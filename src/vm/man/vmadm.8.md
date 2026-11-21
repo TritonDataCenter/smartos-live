@@ -2143,9 +2143,10 @@ tab-complete UUIDs rather than having to type them out for every command.
 
         This is a virtual field and cannot be updated. It will be 'OS' when the
         brand == 'joyent*', 'LX' when the brand == 'lx', 'KVM' when the
-        brand == 'kvm', and 'BHYVE' when the brand == 'bhyve' or 'rshyve'.
+        brand == 'kvm', 'BHYV' when the brand == 'bhyve', and 'RHYV' when the
+        brand == 'rshyve'.
 
-        type: string value, one of: ['OS', 'LX', 'KVM', 'BHYVE']
+        type: string value, one of: ['OS', 'LX', 'KVM', 'BHYV', 'RHYV']
         vmtype: ANY
         listable: yes
         create: no, set by 'brand' property.

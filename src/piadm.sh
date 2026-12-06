@@ -732,6 +732,30 @@ install() {
 
 	# Do every check before creating anything on the bootfs, so that an
 	# exit 1 really means no change was made.
+
+	# When enabling a pool (install_need set by enablepool()), the source
+	# must provide a PI, and a boot image too if the pool has none.
+	if [[ -n "$install_need" ]]; then
+		need_err=""
+		if [[ "$bootonly" == "yes" ]]; then
+			need_err="$1 is a boot image only; a Platform Image"
+			need_err+=" source is needed to enable the pool."
+		elif [[ "$install_need" == "pi+boot" && "$hasboot" != "yes" &&
+		    ! -d "/${bootfs}/boot-${stamp}" ]] && \
+		    { [[ -z "$pitgz" || "$install_nosibling" == "yes" ]] || \
+		    ! find_boot_sibling "$pitgz" "$stamp" > /dev/null; }; then
+			need_err="$1 has no boot image, and pool $pool has"
+			need_err+=" none; use an ISO, or put"
+			need_err+=" boot-${stamp}.tgz next to it."
+		fi
+		if [[ -n "$need_err" ]]; then
+			if [[ "$iso" == "yes" ]]; then
+				umount "${tdir}/mnt"
+			fi
+			/bin/rm -rf "${tdir:?}"
+			err "$need_err"
+		fi
+	fi
 	if [[ "$iso" == "yes" ]]; then
 		# Match-check boot stamp and platform stamp.
 		pstamp=$(cat "${tdir}/mnt/platform/etc/version/platform")
@@ -845,12 +869,11 @@ install() {
 	return 0
 }
 
-# After installing PI tarball $1 with stamp $2 (on pool $3), install the
-# boot image tarball for the same stamp from the same directory, if there is
-# one and boot-$2 is not installed yet.  Both naming schemes are found:
-# boot-$STAMP.tgz and boot-release-$DATE-$STAMP.tgz.  A failure here only
-# warns, as the PI itself is installed.
-install_boot_sibling() {
+# Print the boot image tarball for PI stamp $2 that sits in the same
+# directory as PI tarball $1.  Both naming schemes are found:
+# boot-$STAMP.tgz and boot-release-$DATE-$STAMP.tgz.  Returns 1 if there is
+# none, 2 (after a warning) if there is more than one.
+find_boot_sibling() {
 	local d
 	local -a sibs=()
 
@@ -858,25 +881,36 @@ install_boot_sibling() {
 		[[ -f "$d" ]] && sibs+=( "$d" )
 	done
 	if [[ ${#sibs[@]} -eq 0 ]]; then
-		return 0
-	fi
-	if [[ -e "/${bootfs}/boot-$2" ]]; then
-		vecho "Boot image $2 is already on /${bootfs}, not installing" \
-			"${sibs[0]}"
-		return 0
+		return 1
 	fi
 	if [[ ${#sibs[@]} -gt 1 ]]; then
 		eecho "WARNING: more than one boot image for $2 next to $1;" \
-			"not installing any: ${sibs[*]}"
+			"not using any: ${sibs[*]}"
+		return 2
+	fi
+	echo "${sibs[0]}"
+}
+
+# After installing PI tarball $1 with stamp $2 (on pool $3), install the
+# boot image tarball for the same stamp from the same directory, if there is
+# one and boot-$2 is not installed yet.  A failure here only warns, as the
+# PI itself is installed.
+install_boot_sibling() {
+	local sib
+
+	sib=$(find_boot_sibling "$1" "$2") || return 0
+	if [[ -e "/${bootfs}/boot-$2" ]]; then
+		vecho "Boot image $2 is already on /${bootfs}, not installing" \
+			"$sib"
 		return 0
 	fi
 
-	vecho "Installing boot image ${sibs[0]} for PI $2"
+	vecho "Installing boot image $sib for PI $2"
 	# Subshell: install() exits on errors, and resets the globals the
 	# caller still needs.
-	if ! ( install_expect=$2 install "${sibs[0]}" "$3" ); then
+	if ! ( install_need="" install_expect=$2 install "$sib" "$3" ); then
 		eecho "WARNING: PI $2 installed, but its boot image" \
-			"${sibs[0]} was not."
+			"$sib was not."
 	fi
 	return 0
 }
@@ -1762,11 +1796,24 @@ enablepool() {
 		# For now, proceed clobber-style.
 	fi
 
+	if [[ "$TRITON_CN" != "yes" && "$TRITON_HN" != "yes" ]]; then
+		# Standalone: if install fails without changing anything
+		# (exit 1), undo the dataset and bootfs changes made here.
+		enable_oldbootfs=$(zpool list -Ho bootfs "$pool")
+		# Own copies: install() may change $pool and $bootfs.
+		enable_pool=$pool
+		enable_bootfs=$bootfs
+		enable_created=no
+		enable_phase=prepare
+		trap enablepool_exit EXIT
+	fi
+
 	if ! zfs list -H "$bootfs" > /dev/null 2>&1; then
 		# Create a new bootfs and set it.
 		# NOTE:	 Encryption should be turned off for this dataset.
 		zfs create -o encryption=off "$bootfs" || \
 			fatal "Cannot create $bootfs dataset"
+		enable_created=yes
 	fi
 	# We MAY need to do some reality checking if the `zfs list` shows
 	# $bootfs. For now, just wing it. and plow forward.
@@ -1797,14 +1844,58 @@ enablepool() {
 		echo "before piadm ran."
 		echo ""
 	else
-		install "$installsource" "$pool"
-		if [[ "$bootonly" == "yes" ]]; then
-			fatal "$installsource is a boot image only; installed" \
-				"boot-$installstamp, but a Platform Image" \
-				"source is needed to enable the pool."
+		# Tell install what the pool still needs: a PI, and a boot
+		# image too unless a usable one is already there.
+		if [[ -d /${bootfs}/boot/. && -f /${bootfs}/etc/version/boot ]]
+		then
+			install_need=pi
+		else
+			install_need=pi+boot
 		fi
+		install "$installsource" "$pool"
+		install_need=""
+		enable_phase=installed
 		# install set 'installstamp' on our behalf.
 		activate "$installstamp" "$pool"
+		trap - EXIT
+	fi
+}
+
+# EXIT trap for a standalone enablepool().  An exit 1 before install()
+# finished means install made no change, so put the pool back as it was (the
+# bootfs property, and the dataset if enablepool created it), keeping the
+# "no change" promise.  A failure after install() changed the bootfs is
+# reported as exit 2.
+enablepool_exit() {
+	local rc=$?
+
+	trap - EXIT
+	[[ $rc -eq 0 ]] && return
+
+	if [[ "$enable_phase" == "installed" ]]; then
+		eecho "Pool $enable_pool was changed before the failure" \
+			"(see piadm list $enable_pool)."
+		exit 2
+	fi
+	if [[ $rc -ne 1 ]]; then
+		return
+	fi
+
+	vecho "Undoing bootable changes to pool $enable_pool"
+	cd / || exit 2
+	if [[ "$enable_oldbootfs" == "-" ]]; then
+		enable_oldbootfs=""
+	fi
+	if ! zpool set "bootfs=${enable_oldbootfs}" "$enable_pool"; then
+		eecho "Could not restore bootfs of pool $enable_pool" \
+			"to '${enable_oldbootfs}'"
+		exit 2
+	fi
+	if [[ "$enable_created" == "yes" ]] && \
+	    ! zfs destroy "$enable_bootfs"; then
+		eecho "Could not destroy $enable_bootfs, created for enabling" \
+			"pool $enable_pool"
+		exit 2
 	fi
 }
 

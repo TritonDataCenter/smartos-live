@@ -191,7 +191,13 @@ piadm(8) -- Manage SmartOS Platform Images
         subcommand, it will be used.  Lack of -i is equivalent to `-i media`.
         As mentioned earlier, it is up to the administrator to know which
         pool the system will actually boot. Unlike install, this command will
-        always attempt to install a corresponding boot image as well.
+        always attempt to install a corresponding boot image as well.  The
+        source must therefore provide a Platform Image, and a boot image too
+        unless the pool already has one: an ISO image, or a PI gzipped
+        tarball with its boot image tarball next to it.  A boot image tarball
+        alone is refused.  If the installation fails without changing
+        anything (exit status 1), the pool's bootfs property is restored and
+        a boot filesystem created by this command is destroyed.
 
         The -r flag will refresh a bootable pool's MBR and/or ESP.  This is
         especially useful on mirror or raidz pools that have new devices

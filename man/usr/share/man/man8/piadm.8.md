@@ -228,7 +228,9 @@ piadm(8) -- Manage SmartOS Platform Images
 
         The opposite of `install`, and only accepts a PI-stamp.  If a boot
         image exists with the specified PI-stamp, it will also be removed
-        unless it is the only boot image available.
+        unless it is the only boot image available.  A boot image with no
+        matching Platform Image (see `install`) is removed the same way, by
+        its PI-stamp, unless it is the current boot image.
 
 	`destroy` and `remove` are synonyms, for those used to other
 	distros' `beadm`.
@@ -258,16 +260,31 @@ piadm(8) -- Manage SmartOS Platform Images
           - An ISO image file path.
 
           - A PI gzipped tarball file path.  NOTE this source does not have
-            a boot image in it.
+            a boot image in it.  If a boot image tarball for the same
+            PI-stamp (boot-<PI-stamp>.tgz or boot-release-*-<PI-stamp>.tgz)
+            is in the same directory, and that boot image is not installed
+            yet, it is installed too.
 
-          - A URL to either one of an ISO image or a gzipped PI tarball.
+          - A boot image gzipped tarball file path (containing boot/ and
+            etc/version/boot, like boot-<PI-stamp>.tgz).  Only the boot
+            image is installed, as boot-<PI-stamp>; it is used when the
+            Platform Image with the same PI-stamp is activated.  The
+            current boot image's loader.conf, if present, is copied into
+            the new boot image.  The tarball's etc/ is ignored, unless the
+            pool has no boot image installed, in which case this boot image
+            becomes the current one.  A boot image tarball cannot be used
+            with `bootable -e -i`.
+
+          - A URL to either one of an ISO image, a gzipped PI tarball, or a
+            gzipped boot image tarball.
 
         This command is disallowed on Triton Compute Nodes.
 
       piadm list [ZFS-pool-name]
 
         Lists the available platform images (and boot images) on bootable
-        pools.
+        pools.  A boot image with no matching Platform Image is listed
+        with "-" in the NOW and NEXT columns.
 
       piadm update [ZFS-pool-name]
 

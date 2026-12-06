@@ -49,8 +49,18 @@ JSON to stdout instead for easy machine parsing.
     Watch for only ZFS command events (streaming `zpool history`
     effectively).
 
+`sysevent EC_zone`
+    Watch for all zone events posted by libzonecfg and zoneadmd: zone
+    configurations being created, modified or deleted, and zone state
+    changes (configured, incomplete, installed, ready, running,
+    shutting_down, down).
+
+`sysevent EC_zone ESC_zone_state_change`
+    Watch for only zone state change events.
+
 `sysevent -c com.sun:zones:status status`
-    Watch for only "status" class events in the zones channel
+    Watch for only "status" class events in the zones channel, posted by
+    the kernel when a zone's runtime status changes.
 
 ## NOTES
 

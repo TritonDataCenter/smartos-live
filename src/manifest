@@ -426,6 +426,8 @@ d var/db/imgadm 0755 root bin
 
 # new vmadmd
 s etc/bash/bash_completion.d/vmadm=/usr/vm/etc/vmadm.completion
+f lib/svc/manifest/system/smartdc-ec2-setup.xml 0444 root bin
+f lib/svc/manifest/system/smartdc-ec2-zones.xml 0444 root bin
 f lib/svc/manifest/system/system-vmadmd.xml 0444 root bin
 f lib/svc/manifest/system/system-vminfod.xml 0444 root bin
 f usr/bin/bunyan 0555 root bin
@@ -1098,6 +1100,7 @@ f smartdc/bin/sdc-factoryreset 0555 root bin
 f smartdc/bin/sdc-lastcomm 0555 root bin
 f smartdc/bin/sdc-zfs-io-throttle 0555 root bin
 d smartdc/lib 0555 root bin
+f smartdc/lib/ec2-init.sh 0555 root bin
 f smartdc/lib/ntp_config 0555 root bin
 f smartdc/lib/sdc-on-tty 0555 root bin
 f smartdc/lib/smartos_prompt_config.sh 0555 root bin

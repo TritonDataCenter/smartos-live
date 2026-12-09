@@ -349,6 +349,7 @@ BUILT_SMARTDC_LIB_TARGETS = \
 
 SMARTDC_LIB_TARGETS = \
 	$(BUILT_SMARTDC_LIB_TARGETS) \
+	smartdc/lib/ec2-init.sh \
 	smartdc/lib/smartos_prompt_config.sh
 
 LIBSDC_TARGETS = \
@@ -465,6 +466,10 @@ install: all $(SUBDIRS)
 	    $(DESTDIR)/lib/svc/manifest/system/system-metadata.xml
 	cp vm/smf/system-vminfod.xml \
 	    $(DESTDIR)/lib/svc/manifest/system/system-vminfod.xml
+	cp smartdc/smf/ec2-setup.xml \
+	    $(DESTDIR)/lib/svc/manifest/system/smartdc-ec2-setup.xml
+	cp smartdc/smf/ec2-zones.xml \
+	    $(DESTDIR)/lib/svc/manifest/system/smartdc-ec2-zones.xml
 	mv $(DESTDIR)/usr/vm/sbin/vmadmd.js $(DESTDIR)/usr/vm/sbin/vmadmd
 	mv $(DESTDIR)/usr/vm/sbin/vmadm.js $(DESTDIR)/usr/vm/sbin/vmadm
 	mv $(DESTDIR)/usr/vm/sbin/vminfo.js $(DESTDIR)/usr/vm/sbin/vminfo

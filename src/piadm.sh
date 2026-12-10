@@ -104,7 +104,6 @@ privcheck() {
 # Inventory pools and bootable file systems.
 #
 getbootable() {
-	IFS=" "
 	# Use `mapfile -t` so bash array constructs can work.
 	mapfile -t allbootfs < <(zpool list -Ho name,bootfs | \
 		awk '{if ($2 != "-") print $2 }')
@@ -142,7 +141,7 @@ piname_present_get_bootfs() {
 		usage
 	fi
 
-	poolpresent "$pool"
+	poolpresent "$2"
 
 	getbootable
 	if [[ $numbootfs -gt 1 && "$2" == "" ]]; then
@@ -197,14 +196,48 @@ DEFAULT_URL_PREFIX=https://us-central.manta.mnx.io/Joyent_Dev/public/SmartOS/
 # Default path for piadm's configuration
 PIADM_CONF=/var/piadm/piadm.conf
 
+# latest_stamp
+#
+# Prints the newest PI stamp (YYYYMMDDTHHMMSSZ) available under ${URL_PREFIX},
+# which is assumed to be a Manta directory.  Manta lists a directory in name
+# order, at most 1024 entries per request, so walk every page with "marker"
+# (which is inclusive: each page repeats the previous page's last entry).
+# Stamps sort chronologically by name.  Returns 1 on any failure.
+latest_stamp() {
+	local -i limit=1024 n
+	local page latest="" marker=""
+	local -a query
+
+	while :; do
+		query=( -G --data-urlencode "limit=${limit}" )
+		if [[ -n "$marker" ]]; then
+			query+=( --data-urlencode "marker=${marker}" )
+		fi
+		if ! page=$("${CURL[@]}" "${query[@]}" "${URL_PREFIX%/}"); then
+			eecho "Curl failed fetching PI list from ${URL_PREFIX}"
+			return 1
+		fi
+		[[ -z "$page" ]] && break
+		n=$(json -ga name <<< "$page" | wc -l)
+		marker=$(json -ga name <<< "$page" | tail -1)
+		latest=$( { echo "$latest"; json -ga -c \
+			'this.name.match(/^[0-9]{8}T[0-9]{6}Z$/)' name \
+			<<< "$page"; } | sort | tail -1)
+		(( n < limit )) && break
+	done
+
+	[[ -n "$latest" ]] || return 1
+	echo "$latest"
+}
+
 # fetch_csum
 #
 # Fetches checksums using a platform file as the key.
 #
 # Arguments:
 #   $1 - URL from where to fetch the PI from. The name of the PI
-#   	 is expected to be the last path component of the URL,
-#   	 or the literal string "latest".
+#   	 is expected to be the last path component of the URL, and
+#   	 the PI stamp the path component before it.
 #
 # Environment Variables:
 #   PIADM_NO_SUM     - If set to 1, skips checksum validation.
@@ -212,51 +245,41 @@ PIADM_CONF=/var/piadm/piadm.conf
 #                      the checksum file used for platform images.
 #
 # Notes:
-#   - If "latest" is used, up to 1024 PIs will be listed from ${URL_PREFIX}.
-#     The last one is assumed to be the latest.
 #   - On error, this function exits with code 1, following piadm(8)
 #     convention: the error indicates a failure, but no changes were made
 #     to the system.
-declare csum_platform=""
-declare stamp=""
+#   - Callers run this in a command substitution, so it must not try to
+#     pass anything back through global variables.
 fetch_csum() {
-	if [[ -z "$csum_platform" ]]; then
-		local platform_file
-		if [[ "$1" != "latest" ]]; then
-			IFS='/' read -ra array <<< "$1"
-			platform_file="${array[-1]}"
-			stamp="${array[-2]}"
-		else
-			#latest is a special case, we need find out stamp
-			stamps_url="${URL_PREFIX%/}?limit=1024"
-			stamp=$("${CURL[@]}" "${stamps_url}" |\
-				json -ga -c "this.name.match(/Z$/)" | json -ag name |\
-				sort  | tail -1; exit "${PIPESTATUS[0]}")
-			code=$?
-			if [[ $code -ne 0 ]]; then
-				eecho "Curl failed fetching PI data from ${stamps_url}"
-				return 1
-			fi
-			platform_file="smartos-${stamp}.iso"
-		fi
-		if [[ -z ${PIADM_SUM_URL} ]];then
-			local csum_url="${URL_PREFIX}${stamp}/${PIADM_DIGEST_ALGORITHM:-md5}sums.txt"
-		else
-			local csum_url="${PIADM_SUM_URL}"
-		fi
-		csum_platform=$("${CURL[@]}"  "${csum_url}" |\
-			awk -v pattern="${platform_file}"\
-			'$0 ~ pattern { print $1; exit}'; exit "${PIPESTATUS[0]}")
-		code=$?
-		if [[ $code -ne 0 ]]; then
-			eecho "fetching checksums from ${csum_url}"
-			#force re-calculation of checksum on the next call.
-			csum_platform=""
-			stamp=""
-			return 1
-		fi
+	local platform_file pi_stamp csum_url csum code
+	local -a array
+
+	IFS='/' read -ra array <<< "$1"
+	platform_file="${array[-1]}"
+	pi_stamp="${array[-2]}"
+	if [[ -z ${PIADM_SUM_URL} ]]; then
+		csum_url="${URL_PREFIX%/}/${pi_stamp}/${PIADM_DIGEST_ALGORITHM:-md5}sums.txt"
+	else
+		csum_url="${PIADM_SUM_URL}"
 	fi
-	echo "${csum_platform}"
+
+	# Each line is "<checksum> <filename>".  Compare the file name
+	# exactly (ignoring any leading directory or md5sum-style "*"), as
+	# a regular expression match could pick up a similarly-named file.
+	csum=$("${CURL[@]}" "${csum_url}" | \
+		awk -v f="${platform_file}" \
+		'{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n) }
+		 n == f { print $1; exit }'; exit "${PIPESTATUS[0]}")
+	code=$?
+	if [[ $code -ne 0 ]]; then
+		eecho "Failed fetching checksums from ${csum_url}"
+		return 1
+	fi
+	if [[ -z "$csum" ]]; then
+		eecho "No checksum for ${platform_file} in ${csum_url}"
+		return 1
+	fi
+	echo "${csum}"
 	return 0
 }
 
@@ -429,12 +452,68 @@ mount_installmedia() {
 	return 0
 }
 
+# Directories created on the bootfs by the current install() invocation.
+declare -a install_created
+# Stamp of the PI being installed, always read from the image itself.
+declare stamp
+# "yes" if install() was given a boot image only (boot-$STAMP.tgz).
+declare bootonly=no
+
+# Abort a partially-completed install(): unmount any media, remove the
+# temporary directory and every directory install() created on the bootfs,
+# then exit via fatal().
+install_fail() {
+	if [[ "$iso" == "yes" ]]; then
+		umount "${tdir}/mnt" > /dev/null 2>&1
+	fi
+	/bin/rm -rf "${tdir:?}"
+	for d in "${install_created[@]}"; do
+		/bin/rm -rf "${d:?}"
+	done
+	fatal "$@"
+}
+
+# Copy the contents of directory $1 into the new directory $2, which must
+# not exist yet.  On any failure, abort the installation.
+install_copy() {
+	local -a codes
+
+	mkdir "$2" || install_fail "Can't mkdir $2"
+	install_created+=( "$2" )
+	tar -cf - -C "$1" . | tar -xf - -C "$2"
+	codes=( "${PIPESTATUS[@]}" )
+	if [[ ${codes[0]} -ne 0 || ${codes[1]} -ne 0 ]]; then
+		install_fail "Problem copying $1 to $2" \
+			"(tar exit codes ${codes[0]} ${codes[1]})"
+	fi
+}
+
 # Install a Platform Image.
 #
 # XXX WARNING - there is a security discussion to be had about the integrity
 # of the source.
 install() {
+	install_created=()
+	stamp=""
+	bootonly=no
+	pitgz=""
 	piname_present_get_bootfs "$1" "$2"
+
+	# Special-case of "latest": resolve it to a PI stamp and install that,
+	# so the ISO downloaded and the checksum it is validated against are
+	# guaranteed to belong to the same PI.
+	if [[ "$1" == "latest" ]]; then
+		local latest
+		vecho "Finding the latest Platform Image at $URL_PREFIX"
+		if ! latest=$(latest_stamp); then
+			err "Cannot determine the latest Platform Image" \
+				"from $URL_PREFIX"
+		fi
+		vecho "Latest Platform Image is $latest"
+		install "$latest" "$2"
+		return
+	fi
+
 	tdir=$(mktemp -d)
 	mkdir "${tdir}/mnt"
 
@@ -443,32 +522,7 @@ install() {
 	# ${tdir}/mnt.
 	#
 
-	# Special-case of "latest"
-	if [[ "$1" == "latest" ]]; then
-		# Well-known URL for the latest PI using conventions from
-		# URL_PREFIX.  Grab the latest-version ISO. Before proceeding,
-		# make sure it's the current one.
-		iso=yes
-		vecho "Downloading latest SmartOS ISO"
-		vcurl -o "${tdir}/smartos.iso" "${URL_PREFIX}/smartos-latest.iso"
-		code=$?
-		if [[ $code -ne 0 ]]; then
-			/bin/rm -rf "${tdir}"
-			fatal "Curl exit code $code"
-		fi
-		validate_csum "$1" "${tdir}/smartos.iso"
-		code=$?
-		if [[ $code -ne 0 ]]; then
-			/bin/rm -rf "${tdir}"
-			err "Cannot validate checksum for $1"
-		fi
-		mount -F hsfs "${tdir}/smartos.iso" "${tdir}/mnt"
-		# if user disabled checksums, we don't have a stamp.
-		if [[ -z "${stamp}" ]]; then
-			# For now, assume boot stamp and PI stamp are the same on an ISO...
-			stamp=$(cat "${tdir}/mnt/etc/version/boot")
-		fi
-	elif [[ "$1" == "media" ]]; then
+	if [[ "$1" == "media" ]]; then
 		# Scan the available media to find what we seek.  Same advice
 		# about making sure it's the current one.
 		iso=yes
@@ -477,12 +531,9 @@ install() {
 			err "Cannot find install media"
 		fi
 
-		# if user disabled checksums, we don't have a stamp.
-		if [[ -z "${stamp}" ]]; then
-			# For now, assume boot stamp and PI stamp are the same on
-			# install media.
-			stamp=$(cat "${tdir}/mnt/etc/version/boot")
-		fi
+		# For now, assume boot stamp and PI stamp are the same on
+		# install media (checked below).
+		stamp=$(cat "${tdir}/mnt/etc/version/boot")
 	elif [[ -f $1 ]]; then
 		# File input!  Check for what kind, etc. etc.
 
@@ -492,28 +543,61 @@ install() {
 			# Assume .iso file.
 			vecho "Treating $1 as an ISO file."
 			iso=yes
-			mount -F hsfs "$1" "${tdir}/mnt"
-			# if user disabled checksums, we don't have a stamp.
-			if [[ -z "${stamp}" ]]; then
-				stamp=$(cat "${tdir}/mnt/etc/version/boot")
+			if ! mount -F hsfs "$1" "${tdir}/mnt"; then
+				/bin/rm -rf "${tdir:?}"
+				err "Cannot mount ISO file $1"
 			fi
+			stamp=$(cat "${tdir}/mnt/etc/version/boot")
 		elif [[ "$filetype" == "gzip" ]]; then
-			# SmartOS PI.  Let's confirm it's actually a .tgz...
+			# SmartOS PI or boot image.  Let's confirm it's
+			# actually a .tgz...
 
 			if ! gtar -xzOf "$1" > /dev/null 2>&1; then
 				/bin/rm -rf "${tdir:?}"
 				err "File $1 is not an ISO or a .tgz file."
 			fi
-			# We're most-likely good here.  NOTE: SmartOS/Triton
-			# PI files expand to platform-$STAMP.  Fix it here
-			# before proceeding.
-			vecho "Treating $1 as an .tgz Platform Image file."
-			gtar -xzf "$1" -C "${tdir}/mnt"
-			mv "${tdir}"/mnt/platform-* "${tdir}/mnt/platform"
+			if ! gtar -xzf "$1" -C "${tdir}/mnt"; then
+				/bin/rm -rf "${tdir:?}"
+				err "Cannot extract $1"
+			fi
 			iso=no
-			# if user disabled checksums, we don't have a stamp.
-			if [[ -z "${stamp}" ]]; then
-				stamp=$(cat "${tdir}/mnt/platform/etc/version/platform")
+			pidirs=()
+			for d in "${tdir}"/mnt/platform-*; do
+				[[ -d "$d" ]] && pidirs+=( "$d" )
+			done
+			if [[ ${#pidirs[@]} -eq 0 && -d "${tdir}/mnt/boot" && \
+			    -f "${tdir}/mnt/etc/version/boot" ]]; then
+				# Boot image tarball (boot-$STAMP.tgz): boot/
+				# and etc/version/boot.
+				vecho "Treating $1 as a .tgz boot image file."
+				bootonly=yes
+				stamp=$(cat "${tdir}/mnt/etc/version/boot")
+				if [[ -n "$install_expect" && \
+				    "$stamp" != "$install_expect" ]]; then
+					/bin/rm -rf "${tdir:?}"
+					err "Boot image $1 has stamp $stamp," \
+						"expected $install_expect"
+				fi
+			elif [[ ${#pidirs[@]} -eq 1 ]]; then
+				# NOTE: SmartOS/Triton PI files expand to
+				# platform-$STAMP.  Fix it here before
+				# proceeding.
+				vecho "Treating $1 as a .tgz Platform Image" \
+					"file."
+				if ! mv "${pidirs[0]}" "${tdir}/mnt/platform"
+				then
+					/bin/rm -rf "${tdir:?}"
+					err "Cannot rename ${pidirs[0]}"
+				fi
+				stamp=$(cat \
+				    "${tdir}/mnt/platform/etc/version/platform")
+				pitgz=$1
+			else
+				/bin/rm -rf "${tdir:?}"
+				eecho "File $1 has ${#pidirs[@]} platform-*" \
+					"directories; expected exactly one, or"
+				err "none and boot/ plus etc/version/boot" \
+					"for a boot image."
 			fi
 		else
 			/bin/rm -rf "${tdir:?}"
@@ -540,6 +624,15 @@ install() {
 		    /bin/rm -f /var/run/piadm.http.$$
 			vecho "Downloading from URL $1"
 			if vcurl -o "${tdir}/download" "$1"; then
+				# Validate here: the recursion below treats the
+				# download as a local file, which is not checked.
+				if ! validate_csum "$1" "${tdir}/download"; then
+					/bin/rm -rf "${tdir:?}"
+					eecho "Set PIADM_SUM_URL to the checksum" \
+						"file for $1, or PIADM_NO_SUM=1"
+					eecho "to skip checksum validation."
+					err "Cannot validate checksum for $1"
+				fi
 				# Recurse with the downloaded file.
 				dload=$(mktemp)
 				mv -f "${tdir}/download" "$dload"
@@ -548,7 +641,9 @@ install() {
 				( pwait $$ ; rm -f "$dload" ) &
 				vecho "Installing $1"
 				vecho "	   (downloaded to $dload)"
-				install "$dload" "$2"
+				# Don't look for a boot image next to the
+				# temporary download.
+				install_nosibling=yes install "$dload" "$2"
 				return 0
 			else
 				vecho "Failed to download from URL $1"
@@ -559,7 +654,7 @@ install() {
 
 		# Now that we think it's a boot stamp, check if it's the
 		# current one or if it exists.
-		if [[ -d ${bootfs}/platform-${1} ]]; then
+		if [[ -d /${bootfs}/platform-${1} ]]; then
 			/bin/rm -rf "${tdir}"
 			eecho "PI-stamp $1 appears to be already on /${bootfs}"
 			err "Use  piadm remove $1  to remove any old copies."
@@ -605,13 +700,62 @@ install() {
 		fi
 	fi
 
-	vecho "Installing PI $stamp"
+	# Every source above must have produced a stamp; an empty one would
+	# install into /${bootfs}/platform- (and boot-).
+	if [[ -z "$stamp" ]]; then
+		if [[ "$iso" == "yes" ]]; then
+			umount "${tdir}/mnt"
+		fi
+		/bin/rm -rf "${tdir:?}"
+		err "Cannot determine Platform Image stamp from $1"
+	fi
+
+	# Boot bits come with an ISO or a boot image tarball; platform bits
+	# with anything but a boot image tarball.
+	if [[ "$iso" == "yes" || "$bootonly" == "yes" ]]; then
+		hasboot=yes
+	else
+		hasboot=no
+	fi
+
+	if [[ "$bootonly" == "yes" ]]; then
+		vecho "Installing boot image $stamp"
+	else
+		vecho "Installing PI $stamp"
+	fi
 
 	# At this point we have ${tdir}/mnt which contains at least
-	# "platform".  If "iso" is yes, it also contains "boot",
-	# "boot.catalog" and "etc", but we only really care about boot.catalog
-	# and boot. These may be mounted as read-only, so we can't do mv.
+	# "platform", or for a boot image tarball "boot" and "etc".  If "iso"
+	# is yes, it also contains "boot", "boot.catalog" and "etc", but we
+	# only really care about boot.catalog and boot. These may be mounted
+	# as read-only, so we can't do mv.
 
+	# Do every check before creating anything on the bootfs, so that an
+	# exit 1 really means no change was made.
+
+	# When enabling a pool (install_need set by enablepool()), the source
+	# must provide a PI, and a boot image too if the pool has none.
+	if [[ -n "$install_need" ]]; then
+		need_err=""
+		if [[ "$bootonly" == "yes" ]]; then
+			need_err="$1 is a boot image only; a Platform Image"
+			need_err+=" source is needed to enable the pool."
+		elif [[ "$install_need" == "pi+boot" && "$hasboot" != "yes" &&
+		    ! -d "/${bootfs}/boot-${stamp}" ]] && \
+		    { [[ -z "$pitgz" || "$install_nosibling" == "yes" ]] || \
+		    ! find_boot_sibling "$pitgz" "$stamp" > /dev/null; }; then
+			need_err="$1 has no boot image, and pool $pool has"
+			need_err+=" none; use an ISO, or put"
+			need_err+=" boot-${stamp}.tgz next to it."
+		fi
+		if [[ -n "$need_err" ]]; then
+			if [[ "$iso" == "yes" ]]; then
+				umount "${tdir}/mnt"
+			fi
+			/bin/rm -rf "${tdir:?}"
+			err "$need_err"
+		fi
+	fi
 	if [[ "$iso" == "yes" ]]; then
 		# Match-check boot stamp and platform stamp.
 		pstamp=$(cat "${tdir}/mnt/platform/etc/version/platform")
@@ -621,20 +765,43 @@ install() {
 			err "Boot stamp $stamp mismatches platform stamp" \
 				"$pstamp"
 		fi
+	fi
 
-		if [[ -e "/${bootfs}/boot-${stamp}" ]]; then
+	if [[ "$bootonly" != "yes" && -e /${bootfs}/platform-${stamp} ]]; then
+		if [[ $iso == "yes" ]]; then
 			umount "${tdir}/mnt"
-			/bin/rm -rf "${tdir}"
-			eecho "PI-stamp $stamp has boot bits already" \
-				"on /${bootfs}"
-			err "Use  piadm remove $stamp " \
-				"to remove any old copies."
 		fi
-		mkdir "/${bootfs}/boot-${stamp}" || \
-			eecho "Can't mkdir /${bootfs}/boot-${stamp}"
-		tar -cf - -C "${tdir}/mnt/boot" . | \
-			tar -xf - -C "/${bootfs}/boot-${stamp}" || \
-			eecho "Problem in tar of boot bits"
+		/bin/rm -rf "${tdir}"
+		eecho "PI-stamp $stamp appears to be already on /${bootfs}"
+		err "Use   piadm remove $stamp	 to remove any old copies."
+	fi
+
+	if [[ "$hasboot" == "yes" && -e "/${bootfs}/boot-${stamp}" ]]; then
+		if [[ $iso == "yes" ]]; then
+			umount "${tdir}/mnt"
+		fi
+		/bin/rm -rf "${tdir}"
+		eecho "PI-stamp $stamp has boot bits already" \
+			"on /${bootfs}"
+		err "Use  piadm remove $stamp " \
+			"to remove any old copies."
+	fi
+
+	# A boot image tarball's etc/ (etc/version/boot) is only used when the
+	# pool has no boot image yet; then this one becomes the current one.
+	firstboot=no
+	if [[ "$bootonly" == "yes" ]]; then
+		firstboot=yes
+		for d in "/${bootfs}"/boot-* "/${bootfs}/boot"; do
+			if [[ -e "$d" || -L "$d" ]]; then
+				firstboot=no
+				break
+			fi
+		done
+	fi
+
+	if [[ "$hasboot" == "yes" ]]; then
+		install_copy "${tdir}/mnt/boot" "/${bootfs}/boot-${stamp}"
 
 		[[ -e "/${bootfs}/custom/loader.conf.local" ]] && \
 			ln -sf "../custom/loader.conf.local" \
@@ -644,31 +811,57 @@ install() {
 				"/${bootfs}/boot-${stamp}/loader.rc.local"
 	fi
 
-	if [[ -e /${bootfs}/platform-${stamp} ]]; then
-		if [[ $iso == "yes" ]]; then
-			umount "${tdir}/mnt"
-		fi
-		/bin/rm -rf "${tdir}"
-		eecho "PI-stamp $stamp appears to be already on /${bootfs}"
-		err "Use   piadm remove $stamp	 to remove any old copies."
+	# A boot image tarball carries no loader.conf of its own; carry over
+	# the one from the current boot image, if there is one.
+	if [[ "$bootonly" == "yes" && -f "/${bootfs}/boot/loader.conf" ]]; then
+		vecho "Copying loader.conf from the current boot image" \
+			"($(cat "/${bootfs}/etc/version/boot" 2>/dev/null))"
+		cp -p "/${bootfs}/boot/loader.conf" \
+			"/${bootfs}/boot-${stamp}/loader.conf" || \
+			install_fail "Can't copy /${bootfs}/boot/loader.conf" \
+				"to /${bootfs}/boot-${stamp}"
 	fi
-	mkdir "/${bootfs}/platform-${stamp}" || \
-		eecho "Can't mkdir /${bootfs}/platform-${stamp}"
-	tar -cf - -C "${tdir}/mnt/platform" . | \
-		tar -xf - -C "/${bootfs}/platform-${stamp}" || \
-		eecho "Problem in tar of platform bits"
+
+	if [[ "$firstboot" == "yes" ]]; then
+		vecho "No other boot image on /${bootfs}, making" \
+			"boot-${stamp} the current one."
+		if [[ ! -d "/${bootfs}/etc" ]]; then
+			mkdir "/${bootfs}/etc" || \
+				install_fail "Can't mkdir /${bootfs}/etc"
+			install_created+=( "/${bootfs}/etc" )
+		fi
+		tar -cf - -C "${tdir}/mnt/etc" . | tar -xf - -C "/${bootfs}/etc"
+		codes=( "${PIPESTATUS[@]}" )
+		if [[ ${codes[0]} -ne 0 || ${codes[1]} -ne 0 ]]; then
+			install_fail "Problem copying etc/ to /${bootfs}/etc"
+		fi
+		ln -s "./boot-${stamp}" "/${bootfs}/boot" || \
+			install_fail "Can't link /${bootfs}/boot to boot-${stamp}"
+		install_created+=( "/${bootfs}/boot" )
+		# Keep-the-ramdisk booting, as activate does.
+		grep -q 'fstype="ufs"' "/${bootfs}/boot/loader.conf" \
+			2> /dev/null || \
+			echo 'fstype="ufs"' >> "/${bootfs}/boot/loader.conf"
+	fi
+
+	if [[ "$bootonly" != "yes" ]]; then
+		install_copy "${tdir}/mnt/platform" \
+			"/${bootfs}/platform-${stamp}"
+
+		if [[ ! -f /${bootfs}/platform-${stamp}/etc/version/platform ]]
+		then
+			install_fail "Installation problem (no" \
+			    "${bootfs}/platform-${stamp}/etc/version/platform)"
+		fi
+	fi
 
 	if [[ "$iso" == "yes" ]]; then
 		umount "${tdir}/mnt"
 	fi
 	/bin/rm -rf "${tdir:?}"
 
-	if [[ ! -d /${bootfs}/platform-${stamp} ]]; then
-		fatal "Installation problem (no ${bootfs}/platform-${stamp})"
-	fi
-	if [[ ! -d /${bootfs}/boot-${stamp} && "$iso" == "yes" ]]; then
-		fatal "Installation problem (no ${bootfs}/boot-${stamp}" \
-			"from ISO)"
+	if [[ -n "$pitgz" && "$install_nosibling" != "yes" ]]; then
+		install_boot_sibling "$pitgz" "$stamp" "$2"
 	fi
 
 	# Global variable for enablepool() usage...
@@ -676,7 +869,55 @@ install() {
 	return 0
 }
 
+# Print the boot image tarball for PI stamp $2 that sits in the same
+# directory as PI tarball $1.  Both naming schemes are found:
+# boot-$STAMP.tgz and boot-release-$DATE-$STAMP.tgz.  Returns 1 if there is
+# none, 2 (after a warning) if there is more than one.
+find_boot_sibling() {
+	local d
+	local -a sibs=()
+
+	for d in "$(dirname "$1")"/boot-*"$2"*.tgz; do
+		[[ -f "$d" ]] && sibs+=( "$d" )
+	done
+	if [[ ${#sibs[@]} -eq 0 ]]; then
+		return 1
+	fi
+	if [[ ${#sibs[@]} -gt 1 ]]; then
+		eecho "WARNING: more than one boot image for $2 next to $1;" \
+			"not using any: ${sibs[*]}"
+		return 2
+	fi
+	echo "${sibs[0]}"
+}
+
+# After installing PI tarball $1 with stamp $2 (on pool $3), install the
+# boot image tarball for the same stamp from the same directory, if there is
+# one and boot-$2 is not installed yet.  A failure here only warns, as the
+# PI itself is installed.
+install_boot_sibling() {
+	local sib
+
+	sib=$(find_boot_sibling "$1" "$2") || return 0
+	if [[ -e "/${bootfs}/boot-$2" ]]; then
+		vecho "Boot image $2 is already on /${bootfs}, not installing" \
+			"$sib"
+		return 0
+	fi
+
+	vecho "Installing boot image $sib for PI $2"
+	# Subshell: install() exits on errors, and resets the globals the
+	# caller still needs.
+	if ! ( install_need="" install_expect=$2 install "$sib" "$3" ); then
+		eecho "WARNING: PI $2 installed, but its boot image" \
+			"$sib was not."
+	fi
+	return 0
+}
+
 list() {
+	local -A bootonlys
+
 	if [[ $1 == "-H" ]]; then
 		pool=$2
 	else
@@ -696,6 +937,7 @@ list() {
 			continue
 		fi
 		cd "/$bootfs" || fatal "Could not chdir to /$bootfs"
+		bootonlys=()
 		bootbitsstamp=$(cat etc/version/boot)
 		# Triton Head Nodes are special.
 		if [[ "$TRITON_HN" != "yes" ]]; then
@@ -705,8 +947,17 @@ list() {
 					"$bootfs has non-symlink platform"
 			fi
 			bootstamp=$(cat platform/etc/version/platform)
-			mapfile -t pis \
-				< <(cat platform-*/etc/version/platform)
+			# Boot images with no matching PI (installed from a
+			# boot image tarball) are listed too, sorted in
+			# among the PIs.
+			for d in boot-*; do
+				[[ -d "$d" && ! -L "$d" ]] || continue
+				[[ -d "platform-${d#boot-}" ]] && continue
+				bootonlys[${d#boot-}]=1
+			done
+			mapfile -t pis < <( { cat platform-*/etc/version/platform
+				printf '%s\n' "${!bootonlys[@]}"; } | \
+				grep -v '^$' | sort)
 		else
 			# Triton Head Node case.
 			if [[ ! -d /$bootfs/os ]]; then
@@ -718,6 +969,17 @@ list() {
 			mapfile -t pis < <(cat os/*/platform/etc/version/platform)
 		fi
 		for pi in "${pis[@]}"; do
+			if [[ -n "${bootonlys[$pi]}" ]]; then
+				# Boot image only: no PI to run now or next.
+				if [[ $bootbitsstamp == "$pi" ]]; then
+					bootbits="next"
+				else
+					bootbits="available"
+				fi
+				printf "%-22s %-30s %-10s %-4s %-4s\n" \
+					"$pi" "$bootfs" "$bootbits" "-" "-"
+				continue
+			fi
 			if [[ $activestamp == "$pi" ]]; then
 				active="yes"
 			else
@@ -762,8 +1024,11 @@ update_boot_sectors() {
 	# alter the generation of boot_devices accordingly.  Generate the
 	# pool's boot devices now, in case we did something hyper-clever for
 	# the pool.  s1 may be created, but not yet PCFS...
+	# OpenZFS zpool prints full device paths with -P; strip the
+	# /dev/dsk/ prefix so both old and new zpool output yield cXtYdZ.
 	mapfile -t boot_devices < <(zpool list -vHP "$pool" | \
-		grep -E 'c[0-9]+' | awk '{print $1}' | sed -E 's/s[0-9]+//g')
+		grep -E 'c[0-9]+' | awk '{print $1}' | \
+		sed -E -e 's,^/dev/dsk/,,' -e 's/s[0-9]+$//')
 
 	# Reality check the pool was created with -B.
 	# First way to do this is to check for the `bootsize` property not
@@ -844,7 +1109,7 @@ update_boot_sectors() {
 	# Partial success (altering some of the pool's disks) is good
 	# enough for command success.
 	if [[ $some -eq 0 ]]; then
-		fatal "Could not modify ANY vdevs of pool $2"
+		fatal "Could not modify ANY vdevs of pool $pool"
 	fi
 }
 
@@ -931,7 +1196,7 @@ regenerate_os() {
 
 	defaultpi=$(cat ./platform/etc/version/platform)
 	mapfile -t pis < <(cat platform-*/etc/version/platform | \
-		grep -v ${defaultpi} | sort -r | head -${maxpis})
+		grep -v -x -F "${defaultpi}" | sort -r | head -${maxpis})
 	totalpis=${#pis[@]}
 	if [[ "$totalpis" == "0" ]]; then
 		vecho "No need for the ./os/ directory, only one PI"
@@ -993,38 +1258,73 @@ EOF
 	done
 }
 
+# Point symlink $1 at $2.  Returns non-zero on failure.
+#
+# NOTE: illumos ln(1) has no GNU-style -n, so "ln -sf" onto a symlink to a
+# directory would create the link inside that directory.  Remove it first.
+set_link() {
+	rm -f "$1" && ln -s "$2" "$1"
+}
+
 activate() {
+	local oldboot oldbootver
+
 	pistamp=$1
 	piname_present_get_bootfs "$pistamp" "$2"
-	pool=$(echo "$bootfs" | awk -F/ '{print $1}')
 
 	cd "/$bootfs" || fatal "Could not chdir to /$bootfs"
-	if [[ -d "platform-$pistamp" ]]; then
-		if [[ -f platform/etc/version/platform ]]; then
-			bootstamp=$(cat platform/etc/version/platform)
-		else
-			bootstamp=""
-		fi
-		if [[ $bootstamp == "$pistamp" ]]; then
-			vecho "NOTE: $pistamp is the current active PI."
-			regenerate_os
-			return
-		fi
-	else
+	if [[ ! -d "platform-$pistamp" ]]; then
 		eecho "$pistamp is not a stamp for a PI on pool $pool"
 		usage
 	fi
 
+	if [[ -f platform/etc/version/platform ]]; then
+		bootstamp=$(cat platform/etc/version/platform)
+	else
+		bootstamp=""
+	fi
+	if [[ $bootstamp == "$pistamp" ]]; then
+		# Already the default PI.  Nothing to do unless it has boot
+		# bits of its own that are not the ones in use.
+		if [[ ! -d boot-$pistamp ]] || \
+		    [[ boot -ef boot-$pistamp && \
+		    "$(cat etc/version/boot 2>/dev/null)" == "$pistamp" ]]; then
+			vecho "NOTE: $pistamp is the current active PI."
+			regenerate_os
+			return
+		fi
+		vecho "NOTE: $pistamp is the current active PI, but its boot" \
+			"image is not; switching to boot-$pistamp."
+	fi
+
 	vecho "Platform Image $pistamp will be loaded on next boot,"
 
-	# Okay, at this point we have the platform sorted out.  Let's see if
-	# we can do the same with the boot.
+	# Switch the boot bits first, and roll them back if the boot sectors
+	# cannot be updated, so a failure does not leave the boot bits and the
+	# platform pointing at different PIs.
 	if [[ -d boot-$pistamp ]]; then
-		rm -f boot
-		ln -s ./boot-"$pistamp" boot
+		oldboot=$(cd boot/. 2>/dev/null && basename "$(pwd -P)")
+		oldbootver=$(cat etc/version/boot 2>/dev/null)
+
 		mkdir -p etc/version
-		echo "$pistamp" > etc/version/boot
-		update_boot_sectors "$pool" "$bootfs"
+		if ! set_link boot "./boot-$pistamp" || \
+		    ! echo "$pistamp" > etc/version/boot; then
+			fatal "Could not switch /$bootfs/boot to boot-$pistamp"
+		fi
+
+		# update_boot_sectors exits via fatal() if no vdev could be
+		# updated (so none was changed); run it in a subshell to be
+		# able to recover.
+		if ! ( update_boot_sectors "$pool" "$bootfs" ); then
+			if [[ -n "$oldboot" ]] && \
+			    set_link boot "./$oldboot" && \
+			    echo "$oldbootver" > etc/version/boot; then
+				err "Boot sectors not updated;" \
+					"$pistamp not activated."
+			fi
+			fatal "Boot sectors not updated, and could not" \
+				"restore /$bootfs/boot."
+		fi
 
 		# Fix the loader.conf for keep-the-ramdisk booting.
 		grep -q 'fstype="ufs"' ./boot/loader.conf || \
@@ -1032,18 +1332,20 @@ activate() {
 
 		vecho "    with a new boot image,"
 	else
-		vecho "	   WARNING: $pistamp has no matching boot image, using"
 		if [[ ! -f etc/version/boot ]]; then
 			fatal "No boot version available on /$bootfs"
 		elif [[ ! -d boot/. ]]; then
 			fatal "No boot bits directory on /$bootfs"
 		fi
+		eecho "WARNING: $pistamp has no matching boot image," \
+			"keeping boot image $(cat etc/version/boot)."
 	fi
 
 	vecho "    boot image " "$(cat etc/version/boot)"
 
-	rm -f platform
-	ln -s "./platform-$pistamp" platform
+	if ! set_link platform "./platform-$pistamp"; then
+		fatal "Could not point /$bootfs/platform at platform-$pistamp"
+	fi
 	regenerate_os
 }
 
@@ -1053,35 +1355,39 @@ remove() {
 	cd "/$bootfs" || fatal "Could not chdir to /$bootfs"
 	bootstamp=$(cat platform/etc/version/platform)
 
-	if [[ -d platform-$pistamp ]]; then
-		if [[ $bootstamp == "$pistamp" ]]; then
-			eecho "$pistamp is the next-booting PI." \
-		    		"Please activate another PI"
-			eecho "using 'piadm activate <other-PI-stamp>' first."
+	if [[ ! -d platform-$pistamp && ! -d boot-$pistamp ]]; then
+		eecho "$pistamp is not a stamp for a PI or boot image" \
+			"on pool $pool"
+		usage
+	fi
+
+	if [[ -d platform-$pistamp && $bootstamp == "$pistamp" ]]; then
+		eecho "$pistamp is the next-booting PI." \
+			"Please activate another PI"
+		eecho "using 'piadm activate <other-PI-stamp>' first."
+		usage
+	fi
+
+	# Boot image processing.
+	if [[ -d "boot-$pistamp" ]]; then
+		# Boot bits may be older than the current PI, and the current
+		# PI may not have matching boot bits for some reason. Guard
+		# against shooting yourself in the foot.
+		if [[ "$(cat etc/version/boot 2>/dev/null)" == "$pistamp" ]] ||
+		    [[ boot -ef "boot-$pistamp" ]]; then
+			eecho "$pistamp is the current set of boot" \
+				"binaries.  Please"
+			eecho "activate another pi using" \
+				"'piadm activate <other-PI-stamp>'" \
+				"first."
 			usage
 		fi
+		/bin/rm -rf "boot-$pistamp"
+	fi
 
-		# Boot image processing.
-		if [[ -d "boot-$pistamp" ]]; then
-			# Boot bits may be older than the current PI, and the
-			# current PI may not have matching boot bits for some
-			# reason. Guard against shooting yourself in the foot.
-			if grep -q "$pistamp" etc/version/boot; then
-				eecho "$pistamp is the current set of boot" \
-					"binaries.  Please"
-				eecho "activate another pi using" \
-					"'piadm activate <other-PI-stamp>'" \
-					"first."
-				usage
-			fi
-			/bin/rm -rf "boot-$pistamp"
-		fi
-
+	if [[ -d platform-$pistamp ]]; then
 		/bin/rm -rf "platform-$pistamp"
 		regenerate_os
-	else
-		eecho "$pistamp is not a stamp for a PI on pool $pool"
-		usage
 	fi
 }
 
@@ -1493,11 +1799,24 @@ enablepool() {
 		# For now, proceed clobber-style.
 	fi
 
+	if [[ "$TRITON_CN" != "yes" && "$TRITON_HN" != "yes" ]]; then
+		# Standalone: if install fails without changing anything
+		# (exit 1), undo the dataset and bootfs changes made here.
+		enable_oldbootfs=$(zpool list -Ho bootfs "$pool")
+		# Own copies: install() may change $pool and $bootfs.
+		enable_pool=$pool
+		enable_bootfs=$bootfs
+		enable_created=no
+		enable_phase=prepare
+		trap enablepool_exit EXIT
+	fi
+
 	if ! zfs list -H "$bootfs" > /dev/null 2>&1; then
 		# Create a new bootfs and set it.
 		# NOTE:	 Encryption should be turned off for this dataset.
 		zfs create -o encryption=off "$bootfs" || \
 			fatal "Cannot create $bootfs dataset"
+		enable_created=yes
 	fi
 	# We MAY need to do some reality checking if the `zfs list` shows
 	# $bootfs. For now, just wing it. and plow forward.
@@ -1528,9 +1847,58 @@ enablepool() {
 		echo "before piadm ran."
 		echo ""
 	else
+		# Tell install what the pool still needs: a PI, and a boot
+		# image too unless a usable one is already there.
+		if [[ -d /${bootfs}/boot/. && -f /${bootfs}/etc/version/boot ]]
+		then
+			install_need=pi
+		else
+			install_need=pi+boot
+		fi
 		install "$installsource" "$pool"
+		install_need=""
+		enable_phase=installed
 		# install set 'installstamp' on our behalf.
 		activate "$installstamp" "$pool"
+		trap - EXIT
+	fi
+}
+
+# EXIT trap for a standalone enablepool().  An exit 1 before install()
+# finished means install made no change, so put the pool back as it was (the
+# bootfs property, and the dataset if enablepool created it), keeping the
+# "no change" promise.  A failure after install() changed the bootfs is
+# reported as exit 2.
+enablepool_exit() {
+	local rc=$?
+
+	trap - EXIT
+	[[ $rc -eq 0 ]] && return
+
+	if [[ "$enable_phase" == "installed" ]]; then
+		eecho "Pool $enable_pool was changed before the failure" \
+			"(see piadm list $enable_pool)."
+		exit 2
+	fi
+	if [[ $rc -ne 1 ]]; then
+		return
+	fi
+
+	vecho "Undoing bootable changes to pool $enable_pool"
+	cd / || exit 2
+	if [[ "$enable_oldbootfs" == "-" ]]; then
+		enable_oldbootfs=""
+	fi
+	if ! zpool set "bootfs=${enable_oldbootfs}" "$enable_pool"; then
+		eecho "Could not restore bootfs of pool $enable_pool" \
+			"to '${enable_oldbootfs}'"
+		exit 2
+	fi
+	if [[ "$enable_created" == "yes" ]] && \
+	    ! zfs destroy "$enable_bootfs"; then
+		eecho "Could not destroy $enable_bootfs, created for enabling" \
+			"pool $enable_pool"
+		exit 2
 	fi
 }
 
@@ -1625,7 +1993,8 @@ bootable() {
 			# Check for pcfs partition on pool disks.
 			mapfile -t boot_devices < \
 				<(zpool list -vHP "${pool}" | \
-				grep -E 'c[0-9]+' | awk '{print $1}')
+				grep -E 'c[0-9]+' | awk '{print $1}' | \
+				sed -e 's,^/dev/dsk/,,')
 			for a in "${boot_devices[@]}"; do
 				noslice=$(echo "$a" | sed -E 's/s[0-9]+//g')
 				tdir=$(mktemp -d)

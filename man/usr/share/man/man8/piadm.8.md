@@ -191,7 +191,13 @@ piadm(8) -- Manage SmartOS Platform Images
         subcommand, it will be used.  Lack of -i is equivalent to `-i media`.
         As mentioned earlier, it is up to the administrator to know which
         pool the system will actually boot. Unlike install, this command will
-        always attempt to install a corresponding boot image as well.
+        always attempt to install a corresponding boot image as well.  The
+        source must therefore provide a Platform Image, and a boot image too
+        unless the pool already has one: an ISO image, or a PI gzipped
+        tarball with its boot image tarball next to it.  A boot image tarball
+        alone is refused.  If the installation fails without changing
+        anything (exit status 1), the pool's bootfs property is restored and
+        a boot filesystem created by this command is destroyed.
 
         The -r flag will refresh a bootable pool's MBR and/or ESP.  This is
         especially useful on mirror or raidz pools that have new devices
@@ -228,7 +234,9 @@ piadm(8) -- Manage SmartOS Platform Images
 
         The opposite of `install`, and only accepts a PI-stamp.  If a boot
         image exists with the specified PI-stamp, it will also be removed
-        unless it is the only boot image available.
+        unless it is the only boot image available.  A boot image with no
+        matching Platform Image (see `install`) is removed the same way, by
+        its PI-stamp, unless it is the current boot image.
 
 	`destroy` and `remove` are synonyms, for those used to other
 	distros' `beadm`.
@@ -258,16 +266,31 @@ piadm(8) -- Manage SmartOS Platform Images
           - An ISO image file path.
 
           - A PI gzipped tarball file path.  NOTE this source does not have
-            a boot image in it.
+            a boot image in it.  If a boot image tarball for the same
+            PI-stamp (boot-<PI-stamp>.tgz or boot-release-*-<PI-stamp>.tgz)
+            is in the same directory, and that boot image is not installed
+            yet, it is installed too.
 
-          - A URL to either one of an ISO image or a gzipped PI tarball.
+          - A boot image gzipped tarball file path (containing boot/ and
+            etc/version/boot, like boot-<PI-stamp>.tgz).  Only the boot
+            image is installed, as boot-<PI-stamp>; it is used when the
+            Platform Image with the same PI-stamp is activated.  The
+            current boot image's loader.conf, if present, is copied into
+            the new boot image.  The tarball's etc/ is ignored, unless the
+            pool has no boot image installed, in which case this boot image
+            becomes the current one.  A boot image tarball cannot be used
+            with `bootable -e -i`.
+
+          - A URL to either one of an ISO image, a gzipped PI tarball, or a
+            gzipped boot image tarball.
 
         This command is disallowed on Triton Compute Nodes.
 
       piadm list [ZFS-pool-name]
 
         Lists the available platform images (and boot images) on bootable
-        pools.
+        pools.  A boot image with no matching Platform Image is listed
+        with "-" in the NOW and NEXT columns.
 
       piadm update [ZFS-pool-name]
 

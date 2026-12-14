@@ -67,7 +67,45 @@ var smartos_payload = {
     customer_metadata: {hello: 'world'}
 };
 
-[['zone', smartos_payload], ['kvm', kvm_payload]].forEach(function (d) {
+var bhyve_payload = {
+    alias: 'test-send-recv-' + process.pid,
+    brand: 'bhyve',
+    autoboot: false,
+    do_not_inventory: true,
+    ram: 512,
+    vcpus: 1,
+    flexible_disk_size: 2048,
+    disks: [{boot: true, model: 'virtio', size: 512}]
+};
+
+/*
+ * Run in a child so VM.receive can consume stdin. Let the event loop drain
+ * after the callback. An immediate process.exit can hide a second callback
+ * from the asynchronous zoneadm detach/attach sequence.
+ */
+function receiveBundle() {
+    var vm = require('/usr/vm/node_modules/VM');
+    vm.receive('-', {}, function (err) {
+        if (err) {
+            throw err;
+        }
+    });
+}
+
+function readLimits(vmobj, callback) {
+    cp.execFile('/usr/sbin/zfs', ['get', '-Hp', '-o', 'property,value',
+        'quota,reservation,refquota,refreservation', vmobj.zfs_filesystem],
+        callback);
+}
+
+var cases = [
+    ['zone', smartos_payload],
+    ['kvm', kvm_payload],
+    ['bhyve', bhyve_payload]
+];
+
+cases.forEach(function (d) {
+    var limits;
     var abort = false;
     var bundle_filename;
     var vmobj;
@@ -93,6 +131,14 @@ var smartos_payload = {
                 }
 
                 vmobj = o;
+                if (thing_name === 'bhyve') {
+                    readLimits(vmobj, function (err, values) {
+                        t.ifError(err, 'read ZFS limits before send');
+                        limits = values;
+                        t.end();
+                    });
+                    return;
+                }
                 t.ok(true, 'created VM: ' + vmobj.uuid);
                 t.end();
             });
@@ -137,6 +183,7 @@ var smartos_payload = {
                 abort = true;
                 console.error(stderr);
                 t.end();
+                return;
             }
 
             VM.load(vmobj.uuid, function (e, o) {
@@ -190,7 +237,13 @@ var smartos_payload = {
         var rs = fs.createReadStream(bundle_filename);
         var stderr = '';
 
-        var child = cp.spawn(VMADM, ['recv']);
+        var child;
+        if (thing_name === 'bhyve') {
+            child = cp.spawn(process.execPath,
+                ['-e', '(' + receiveBundle.toString() + ')()']);
+        } else {
+            child = cp.spawn(VMADM, ['recv']);
+        }
         rs.pipe(child.stdin);
         child.stderr.setEncoding('utf8');
         child.stderr.on('data', function (data) {
@@ -198,7 +251,7 @@ var smartos_payload = {
         });
 
         child.once('error', function (err) {
-            t.ok(false, util.format('vm send to "%s": %s',
+            t.ok(false, util.format('vm receive from "%s": %s',
                 bundle_filename, err.message));
             abort = true;
             t.end();
@@ -211,11 +264,11 @@ var smartos_payload = {
             } catch (e) {}
 
             if (code !== 0) {
-                t.ok(false, util.format('vm send to "%s": code %d',
+                t.ok(false, util.format('vm receive from "%s": code %d',
                     bundle_filename, code));
                 console.error(stderr);
-                abort = true;
                 t.end();
+                return;
             }
 
             var started = Math.floor(Date.now() / 1000);
@@ -284,6 +337,14 @@ var smartos_payload = {
                         }
                     });
 
+                    if (thing_name === 'bhyve') {
+                        readLimits(obj, function (err, values) {
+                            t.ifError(err, 'read ZFS limits after receive');
+                            t.equal(values, limits, 'ZFS limits preserved');
+                            t.end();
+                        });
+                        return;
+                    }
                     t.end();
                 });
             }

@@ -88,6 +88,9 @@ fatal()
 	if [[ -n "$1" ]]; then
 		echo "ERROR: $1"
 	fi
+	if [[ $(getanswer "unattended") == "true" ]]; then
+		exit 1
+	fi
 	echo
 	echo "System configuration failed, launching a shell."
 	echo "You must reboot to re-run system configuration."
@@ -1358,8 +1361,11 @@ setting a hostname.\n\n"
 		printf "$message"
 	fi
 
+	# Keep the password out of the setup log.
+	set +o xtrace
 	promptpw "Enter root password" "nolen" "$root_shadow" "root_password"
 	root_shadow="$val"
+	set -o xtrace
 
 	promptopt "Enter system hostname" "$hostname" "hostname"
 	hostname="$val"
@@ -1449,7 +1455,9 @@ create_zpools "$DISK_LAYOUT"
 mv $tmp_config /usbkey/config || fatal "failed to persist configuration"
 
 # set the root password
+set +o xtrace
 root_shadow=$(/usr/lib/cryptpass "$root_shadow")
+set -o xtrace
 sed -e "s|^root:[^\:]*:|root:${root_shadow}:|" /etc/shadow > /usbkey/shadow \
       && chmod 400 /usbkey/shadow
 [[ $? -eq 0 ]] || fatal "failed to preserve root pasword"

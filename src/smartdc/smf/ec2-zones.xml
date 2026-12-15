@@ -14,17 +14,14 @@
     <dependency name="network" grouping="require_all" restart_on="none" type="service">
       <service_fmri value="svc:/network/physical:default" />
     </dependency>
-    <dependency name="ipfilter" grouping="optional_all" restart_on="none" type="service">
+    <dependency name="ipfilter" grouping="optional_all" restart_on="restart" type="service">
       <service_fmri value="svc:/network/ipfilter" />
     </dependency>
     <dependent name="ec2-zones_zones" grouping="optional_all" restart_on="none">
       <service_fmri value="svc:/system/zones" />
     </dependent>
-    <dependent name="ec2-zones_vmadmd" grouping="optional_all" restart_on="none">
-      <service_fmri value="svc:/system/smartdc/vmadmd" />
-    </dependent>
-    <exec_method type="method" name="start" exec="/smartdc/lib/ec2-init.sh network" timeout_seconds="0" />
-    <exec_method type="method" name="stop" exec=":true" timeout_seconds="60" />
+    <exec_method type="method" name="start" exec="/smartdc/lib/ec2-init.sh network" timeout_seconds="300" />
+    <exec_method type="method" name="stop" exec="/smartdc/lib/ec2-init.sh network-stop" timeout_seconds="60" />
     <property_group name="startd" type="framework">
       <propval name="duration" type="astring" value="transient" />
     </property_group>

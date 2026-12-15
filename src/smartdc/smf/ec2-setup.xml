@@ -14,6 +14,11 @@
     <dependency name="filesystem" grouping="require_all" restart_on="none" type="service">
       <service_fmri value="svc:/system/filesystem/smartdc" />
     </dependency>
+    <dependency name="network" grouping="require_all" restart_on="none" type="service">
+      <service_fmri value="svc:/network/loopback" />
+      <service_fmri value="svc:/network/datalink-management" />
+      <service_fmri value="svc:/network/ip-interface-management" />
+    </dependency>
     <dependent name="ec2-setup_config" grouping="optional_all" restart_on="none">
       <service_fmri value="svc:/system/smartdc/config" />
     </dependent>

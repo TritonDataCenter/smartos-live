@@ -9,10 +9,14 @@
 
 #
 # SmartOS on Amazon EC2.  "setup" runs before smartdc/config: on first boot it
-# sets the system up from an answer file built from instance metadata, and on
-# the boot after that it stores the launch key pair's public key in /usbkey.
-# "network" runs after network/physical and puts the prefixes delegated to the
-# instance's network interface on an etherstub for zones.
+# creates the zones pool and sets the system up from an answer file built from
+# instance metadata, and on the boot after that it stores the launch key pair's
+# public key in /usbkey.  "network" runs after network/physical and puts the
+# prefixes delegated to the instance's network interface on an etherstub for
+# zones; "network-stop" takes that down again.
+#
+# Only a pool that "setup" created is managed.  A system set up by hand is
+# left alone unless the pool is given the property smartdc:ec2-init=managed.
 #
 
 set -o xtrace
@@ -20,15 +24,21 @@ set -o xtrace
 . /lib/svc/share/smf_include.sh
 
 export PATH=/usr/sbin:/usr/bin:/sbin
+export LC_ALL=C
 
 IMDS=http://169.254.169.254/latest
 IMDS_ADDR=169.254.169.254/32
 IMDS_ADDR6=fd00:ec2::254/128
 ANSWERS=/etc/svc/volatile/ec2-answers.json
 NAT_RULES=/etc/svc/volatile/ec2-zones.ipnat
+FWD_LINK=/etc/svc/volatile/ec2-zones.link
+SETUP_LOG=/var/log/prompt-config.log
 USBKEY=/usbkey
 KEYFILE=authorized_keys
 STAMP=$USBKEY/ec2-instance-id
+POOL=zones
+POOL_PROP=smartdc:ec2-init
+EBS_PRODUCT='Elastic Block Store'
 VPC_TAG=vpc0
 VPC_GW=vpcgw0
 
@@ -47,8 +57,14 @@ function warn
 function on_ec2
 {
     /bin/bootparams | grep -q '^smartos=true' || return 1
+    /bin/bootparams | grep -q '^noimport=true' && return 1
     [[ $(smbios -t 1 | awk -F': ' '/Manufacturer:/ { print $2 }') == \
         "Amazon EC2" ]]
+}
+
+function managed
+{
+    [[ $(zfs get -Ho value $POOL_PROP $POOL 2>/dev/null) == managed ]]
 }
 
 # The instance ID is the baseboard asset tag, so no network is needed for it.
@@ -74,18 +90,23 @@ function valid_key
     [[ $1 != *$'\n'* && $1 =~ $re ]]
 }
 
-# An IPv4 network in CIDR form with no host bits set.
+#
+# An IPv4 network in CIDR form, written without leading zeros and with no
+# host bits set.  With a second argument the prefix length must equal it.
+#
 function valid_cidr
 {
-    local re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$'
+    local o='(0|[1-9][0-9]{0,2})'
+    local re="^$o\\.$o\\.$o\\.$o/([1-9][0-9]?)\$"
     local a b c d len n
 
     [[ $1 =~ $re ]] || return 1
-    a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]}))
-    c=$((10#${BASH_REMATCH[3]})) d=$((10#${BASH_REMATCH[4]}))
-    len=$((10#${BASH_REMATCH[5]}))
+    a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+    c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+    len=${BASH_REMATCH[5]}
     (( a <= 255 && b <= 255 && c <= 255 && d <= 255 )) || return 1
     (( len >= 8 && len <= 30 )) || return 1
+    [[ -z $2 ]] || (( len == $2 )) || return 1
     n=$(( (a << 24) | (b << 16) | (c << 8) | d ))
     (( (n & ((1 << (32 - len)) - 1)) == 0 ))
 }
@@ -115,7 +136,7 @@ function imds_token
 
     set +o xtrace
     TOKEN=
-    for ((i = 0; i < 30 && ${#TOKEN} == 0; i++)); do
+    for ((i = 0; i < 10 && ${#TOKEN} == 0; i++)); do
         (( i == 0 )) || sleep 2
         TOKEN=$(curl -sf -m 5 --noproxy '*' -X PUT \
             -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' \
@@ -166,7 +187,116 @@ function link_down
     $BORROWED || return 0
     ifconfig $LINK dhcp release 2>/dev/null
     ifconfig $LINK unplumb 2>/dev/null
-    BORROWED=false
+    ifconfig $LINK >/dev/null 2>&1 || BORROWED=false
+}
+
+# Prints the bytes at an offset of a disk as hex digits.
+function disk_bytes
+{
+    local off=$2 len=$3
+
+    dd if=/dev/rdsk/${1}p0 bs=512 skip=$((off / 512)) \
+        count=$(((off % 512 + len + 511) / 512)) 2>/dev/null |
+        od -An -v -tx1 -j $((off % 512)) -N $len | tr -d ' \n'
+}
+
+#
+# True if the disk carries a partition table or a file system that
+# "zpool create" does not know to look for.
+#
+function disk_in_use
+{
+    local d=$1
+
+    [[ $(disk_bytes $d 510 2) == 55aa ]] && return 0          # MBR
+    [[ $(disk_bytes $d 512 8) == 4546492050415254 ]] && return 0  # GPT
+    [[ $(disk_bytes $d 0 4) == 58465342 ]] && return 0        # XFS
+    [[ $(disk_bytes $d 0 4) == 4c554b53 ]] && return 0        # LUKS
+    [[ $(disk_bytes $d 1080 2) == 53ef ]] && return 0         # ext2/3/4
+    [[ $(disk_bytes $d 536 8) == 4c564d3220303031 ]] && return 0  # LVM2
+    [[ $(disk_bytes $d 65600 8) == 5f42485266535f4d ]] && return 0  # btrfs
+    return 1
+}
+
+#
+# Prints the diskinfo line of the one disk the pool may be created on: the
+# only EBS volume besides the boot disk.  Instance store disks do not survive
+# a stop, and with a choice of volumes the choice is not ours to make.
+#
+function pool_disk
+{
+    local line disk found= n=0
+
+    while IFS= read -r line; do
+        [[ $line == *"$EBS_PRODUCT"* ]] || continue
+        disk=$(echo "$line" | awk '{ print $2 }')
+        fstyp -v /dev/dsk/${disk}s2 2>/dev/null |
+            grep -q '^Volume Label: SMARTOSBOOT' && continue
+        found=$line
+        (( n++ ))
+    done < <(diskinfo -Hp)
+    (( n == 1 )) || return 1
+    echo "$found"
+}
+
+#
+# Without -f, mkzpool refuses a disk that ZFS can see is in use.  Setup skips
+# pool creation when the pool exists.
+#
+function create_pool
+{
+    local line=$1
+    local disk
+
+    disk=$(echo "$line" | awk '{ print $2 }')
+    if disk_in_use $disk; then
+        warn "$disk is not empty"
+        return 1
+    fi
+    echo "$line" > /etc/svc/volatile/ec2-pool.disks &&
+        disklayout -f /etc/svc/volatile/ec2-pool.disks single \
+        > /etc/svc/volatile/ec2-pool.json &&
+        mkzpool $POOL /etc/svc/volatile/ec2-pool.json &&
+        zfs set atime=off $POOL &&
+        zfs set $POOL_PROP=managed $POOL
+}
+
+# Sets root's password to a random value that is not kept anywhere.
+function reset_root_password
+{
+    local pw hash rc
+
+    set +o xtrace
+    pw=$(openssl rand -hex 24)
+    hash=
+    (( ${#pw} == 48 )) && hash=$(/usr/lib/cryptpass "$pw")
+    pw=
+    rc=1
+    # /etc/shadow is this file, mounted over; it must be written in place.
+    if [[ -n $hash ]] && sed -e "s|^root:[^:]*:|root:${hash}:|" \
+        $USBKEY/shadow > $USBKEY/shadow.ec2; then
+        cat $USBKEY/shadow.ec2 > $USBKEY/shadow
+        rc=$?
+    fi
+    rm -f $USBKEY/shadow.ec2
+    set -o xtrace
+    return $rc
+}
+
+#
+# The instance was made from another instance's pool.  Nothing that
+# identified the old one may carry over: the ssh service makes new host keys
+# when there are none.
+#
+function new_identity
+{
+    local mac=$1
+
+    rm -f /var/ssh/ssh_host_*
+    [[ -z $(ls /var/ssh/ssh_host_* 2>/dev/null) ]] || return 1
+    reset_root_password || return 1
+    sed -e "s/^admin_nic=.*/admin_nic=$mac/" $USBKEY/config \
+        > $USBKEY/config.ec2 && mv $USBKEY/config.ec2 $USBKEY/config
 }
 
 #
@@ -177,21 +307,35 @@ function link_down
 #
 function update_key
 {
-    local id=$1
-    local key rc file
+    local id=$1 cloned=$2
+    local key rc file mac
 
     file=$(nawk -F= '$1 == "root_authorized_keys_file" { print $2 }' \
         $USBKEY/config)
-    if [[ -n $file && $file != "$KEYFILE" ]]; then
-        echo "$id" > $STAMP
-        return
+    if [[ -z $file || $file == "$KEYFILE" ]]; then
+        rm -f $USBKEY/config.inc/$KEYFILE
+        if [[ -e $USBKEY/config.inc/$KEYFILE ]]; then
+            warn "could not remove the old ssh key"
+            return 1
+        fi
     fi
-    rm -f $USBKEY/config.inc/$KEYFILE
 
     if ! link_up; then
         warn "no metadata service; root has no ssh key until the next boot"
         return 0
     fi
+    if $cloned; then
+        if ! mac=$(imds_get meta-data/mac) || ! valid_mac "$mac" ||
+            ! new_identity "$mac"; then
+            warn "could not give this instance its own identity"
+            return 1
+        fi
+    fi
+    if [[ -n $file && $file != "$KEYFILE" ]]; then
+        echo "$id" > $STAMP
+        return
+    fi
+
     key=$(imds_get meta-data/public-keys/0/openssh-key)
     rc=$?
     if (( rc == ENOKEY )); then
@@ -276,45 +420,21 @@ ANSWERS
 #
 function scrub_setup_log
 {
-    local log=/var/log/prompt-config.log
-
-    [[ -f $log ]] || return 0
-    (umask 077; sed -e 's/[0-9a-f]\{48\}/<redacted>/g' $log > $log.ec2) &&
-        mv $log.ec2 $log
+    [[ -f $SETUP_LOG ]] || return 0
+    (umask 077; sed -e 's/[0-9a-f]\{48\}/<redacted>/g' $SETUP_LOG \
+        > $SETUP_LOG.ec2) && mv $SETUP_LOG.ec2 $SETUP_LOG
 }
 
-function setup
+function first_boot
 {
-    local id=$(instance_id)
-    local mac
+    local id=$1
+    local mac disk
 
-    trap link_down EXIT
-
-    if ! valid_id "$id"; then
-        warn "no instance ID in SMBIOS; leaving setup alone"
+    if ! disk=$(pool_disk); then
+        warn "need exactly one EBS volume besides the boot disk for the" \
+            "$POOL pool; leaving setup to the console"
         return 0
     fi
-
-    if [[ -f $USBKEY/config ]]; then
-        if [[ ! -f $USBKEY/shadow || ! -d $USBKEY/ssh ]]; then
-            warn "an earlier setup did not finish; not installing a key"
-            return 0
-        fi
-        [[ -f $STAMP && $(<$STAMP) == "$id" ]] && return 0
-        [[ -f $STAMP ]] || scrub_setup_log ||
-            warn "could not remove the root password from the setup log"
-        update_key "$id" || warn "could not store root's ssh key"
-        link_down
-        return 0
-    fi
-
-    # A pool with no configuration is a setup that stopped part way.
-    if zpool list -Ho name zones >/dev/null 2>&1; then
-        warn "a zones pool exists but the system is not set up;" \
-            "leaving setup to the console"
-        return 0
-    fi
-
     if ! link_up || ! mac=$(imds_get meta-data/mac) || ! valid_mac "$mac"; then
         link_down
         warn "no metadata service; leaving setup to the console"
@@ -322,6 +442,10 @@ function setup
     fi
     link_down
 
+    if ! create_pool "$disk"; then
+        warn "could not create the $POOL pool; leaving setup to the console"
+        return 0
+    fi
     # The copy of /etc/ssh that setup saves to /usbkey inherits this.
     if ! harden_sshd || ! write_answers "$mac" "$id"; then
         rm -f $ANSWERS
@@ -333,7 +457,47 @@ function setup
     /smartdc/lib/sdc-on-tty -d /dev/console \
         /smartdc/lib/smartos_prompt_config.sh -f $ANSWERS $USBKEY
     rm -f $ANSWERS
+    scrub_setup_log
     warn "unattended setup did not finish"
+}
+
+function setup
+{
+    local id cloned=false
+
+    trap link_down EXIT
+
+    id=$(instance_id)
+    if ! valid_id "$id"; then
+        warn "no instance ID in SMBIOS; leaving setup alone"
+        return 0
+    fi
+
+    if [[ ! -f $USBKEY/config ]]; then
+        # A pool with no configuration is a setup that stopped part way.
+        if zpool list -Ho name $POOL >/dev/null 2>&1; then
+            warn "a $POOL pool exists but the system is not set up;" \
+                "leaving setup to the console"
+            return 0
+        fi
+        first_boot "$id"
+        return 0
+    fi
+
+    managed || return 0
+    if [[ ! -f $USBKEY/shadow || ! -d $USBKEY/ssh ]]; then
+        warn "an earlier setup did not finish; not installing a key"
+        return 0
+    fi
+    if [[ -f $STAMP ]]; then
+        [[ $(<$STAMP) == "$id" ]] && return 0
+        cloned=true
+    else
+        scrub_setup_log ||
+            warn "could not remove the root password from the setup log"
+    fi
+    update_key "$id" $cloned || warn "could not store root's ssh key"
+    link_down
     return 0
 }
 
@@ -352,51 +516,71 @@ function prefix_gateway
 }
 
 #
-# A zone must not read the host's instance metadata or credentials.  The rules
-# go first in the list, and in the files that an ipfilter restart reads.
+# Puts one rule first in the active list and first in the file that an
+# ipfilter restart reads.  $1 is -6 for IPv6.  ipfstat prints "any" as ::/0
+# for IPv6.
 #
-function block_imds
+function block_first
 {
-    local rule="block in quick on $VPC_GW from any to $IMDS_ADDR"
-    local rule6="block in quick on $VPC_GW from any to $IMDS_ADDR6"
+    local family=$1 addr=$2 conf=$3
+    local rule="block in quick on $VPC_GW from any to $addr"
+    local shown="block in quick on $VPC_GW from (any|::/0) to $addr"
 
-    ipf -V | grep -q 'Running: yes' || ipf -E || return 1
-
-    # ipfstat prints "any" as ::/0 for IPv6.
-    local have="^block in quick on $VPC_GW from .* to"
-
-    ipfstat -i 2>/dev/null | grep -q "$have $IMDS_ADDR\$" ||
-        echo "@0 $rule" | ipf -f - || return 1
-    ipfstat -6 -i 2>/dev/null | grep -q "$have $IMDS_ADDR6\$" ||
-        echo "@0 $rule6" | ipf -6 -f - || return 1
-    ipfstat -i | grep -q "$have $IMDS_ADDR\$" || return 1
-    ipfstat -6 -i | grep -q "$have $IMDS_ADDR6\$" || return 1
-
-    grep -q "^$rule\$" /etc/ipf/ipf.conf 2>/dev/null ||
-        echo "$rule" >> /etc/ipf/ipf.conf || return 1
-    grep -q "^$rule6\$" /etc/ipf/ipf6.conf 2>/dev/null ||
-        echo "$rule6" >> /etc/ipf/ipf6.conf || return 1
+    if ! ipfstat $family -i 2>/dev/null | head -1 | egrep -q "^$shown\$"; then
+        echo "$rule" | ipf $family -rf - 2>/dev/null
+        echo "@0 $rule" | ipf $family -f - || return 1
+        ipfstat $family -i | head -1 | egrep -q "^$shown\$" || return 1
+    fi
+    if [[ $(head -1 $conf 2>/dev/null) != "$rule" ]]; then
+        # grep fails when the file is missing or has no other line.
+        { echo "$rule"; grep -v "^$rule\$" $conf 2>/dev/null; true; } \
+            > $conf.ec2 && mv $conf.ec2 $conf || return 1
+    fi
 }
 
-# Takes down what an earlier run of "network" put up.
+function ipf_running
+{
+    ipf -V | grep -q 'Running: yes'
+}
+
+# A zone must not read the host's instance metadata or credentials.
+function block_imds
+{
+    block_first '' $IMDS_ADDR /etc/ipf/ipf.conf &&
+        block_first -6 $IMDS_ADDR6 /etc/ipf/ipf6.conf
+}
+
+#
+# Takes down what an earlier run of "network" put up.  Forwarding on the
+# uplink is turned off only if "network" turned it on.
+#
 function network_reset
 {
-    local link=$1
+    local rc=0
 
-    ipadm set-ifprop -t -p forwarding=off -m ipv4 $link
-    if [[ -f $NAT_RULES ]]; then
-        ipnat -rf $NAT_RULES
-        rm -f $NAT_RULES
+    if [[ -f $FWD_LINK ]]; then
+        ipadm set-ifprop -t -p forwarding=off -m ipv4 $(<$FWD_LINK) &&
+            rm -f $FWD_LINK || rc=1
     fi
-    ifconfig $VPC_GW unplumb 2>/dev/null
-    return 0
+    # Stopping ipfilter takes the rules with it.
+    if [[ -f $NAT_RULES ]]; then
+        if ! ipf_running || ipnat -rf $NAT_RULES; then
+            rm -f $NAT_RULES
+        else
+            rc=1
+        fi
+    fi
+    if ifconfig $VPC_GW >/dev/null 2>&1; then
+        ifconfig $VPC_GW unplumb || rc=1
+    fi
+    return $rc
 }
 
 function network
 {
     local mac link prefixes cidrs prefix cidr gw mask rc first=true
 
-    [[ -f $USBKEY/config ]] || return 0
+    [[ -f $USBKEY/config ]] && managed || return 0
 
     if ! imds_token || ! mac=$(imds_get meta-data/mac) ||
         ! valid_mac "$mac" || ! link=$(link_for_mac $mac); then
@@ -406,24 +590,37 @@ function network
     prefixes=$(imds_get meta-data/network/interfaces/macs/$mac/ipv4-prefix)
     rc=$?
     if (( rc == ENOKEY )); then
-        network_reset $link
-        return 0
+        network_reset
+        return
     fi
     cidrs=$(imds_get \
         meta-data/network/interfaces/macs/$mac/vpc-ipv4-cidr-blocks) || rc=1
-    if (( rc != 0 )); then
+    if (( rc != 0 )) || [[ -z $prefixes || -z $cidrs ]]; then
         warn "could not read the delegated prefixes; zone networking" \
             "not changed"
         return 1
     fi
-    for cidr in $prefixes $cidrs; do
-        if ! valid_cidr $cidr; then
-            warn "bad network \"$cidr\" from the metadata service"
-            return 1
-        fi
+    for prefix in $prefixes; do
+        valid_cidr $prefix 28 && continue
+        warn "bad prefix \"$prefix\" from the metadata service"
+        return 1
+    done
+    for cidr in $cidrs; do
+        valid_cidr $cidr && continue
+        warn "bad network \"$cidr\" from the metadata service"
+        return 1
     done
 
-    network_reset $link
+    network_reset || return 1
+
+    #
+    # Without the packet filter there is no way to keep zones away from the
+    # metadata service.  The service is restarted when ipfilter comes back.
+    #
+    if ! ipf_running; then
+        warn "ipfilter is not running; zone networking stays down"
+        return 0
+    fi
 
     nictagadm exists $VPC_TAG >/dev/null 2>&1 ||
         nictagadm add -l $VPC_TAG || return 1
@@ -438,7 +635,7 @@ function network
     # Nothing is forwarded until this is in place.
     if ! block_imds; then
         warn "could not block the metadata service from zones"
-        ifconfig $VPC_GW unplumb
+        network_reset
         return 1
     fi
 
@@ -449,10 +646,10 @@ function network
     for prefix in $prefixes; do
         read -r gw mask <<< "$(prefix_gateway $prefix)"
         if $first; then
-            ifconfig $VPC_GW inet $gw netmask $mask up >&2 || return 1
+            ifconfig $VPC_GW inet $gw netmask $mask up >&2 || rc=1
             first=false
         else
-            ifconfig $VPC_GW addif $gw netmask $mask up >&2 || return 1
+            ifconfig $VPC_GW addif $gw netmask $mask up >&2 || rc=1
         fi
         for cidr in $cidrs; do
             echo "map $link from $prefix to $cidr -> 0/0"
@@ -460,13 +657,23 @@ function network
         echo "map $link from $prefix to any -> 0/32 portmap tcp/udp auto"
         echo "map $link from $prefix to any -> 0/32"
     done > $NAT_RULES
-    if ! ipnat -f $NAT_RULES; then
-        network_reset $link
+    if (( rc != 0 )) || ! ipnat -f $NAT_RULES; then
+        network_reset
         return 1
     fi
 
-    ipadm set-ifprop -t -p forwarding=on -m ipv4 $VPC_GW || return 1
-    ipadm set-ifprop -t -p forwarding=on -m ipv4 $link || return 1
+    if ! ipadm set-ifprop -t -p forwarding=on -m ipv4 $VPC_GW; then
+        network_reset
+        return 1
+    fi
+    if [[ $(ipadm show-ifprop -p forwarding -m ipv4 -co current $link) \
+        != on ]]; then
+        echo $link > $FWD_LINK
+        if ! ipadm set-ifprop -t -p forwarding=on -m ipv4 $link; then
+            network_reset
+            return 1
+        fi
+    fi
 }
 
 case "$1" in
@@ -478,8 +685,11 @@ network)
     on_ec2 || exit $SMF_EXIT_OK
     network || exit $SMF_EXIT_ERR_FATAL
     ;;
+network-stop)
+    network_reset || exit $SMF_EXIT_ERR_FATAL
+    ;;
 *)
-    echo "Usage: $0 { setup | network }"
+    echo "Usage: $0 { setup | network | network-stop }"
     exit $SMF_EXIT_ERR_FATAL
     ;;
 esac

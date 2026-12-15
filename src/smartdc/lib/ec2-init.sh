@@ -32,12 +32,14 @@ IMDS_ADDR6=fd00:ec2::254/128
 ANSWERS=/etc/svc/volatile/ec2-answers.json
 NAT_RULES=/etc/svc/volatile/ec2-zones.ipnat
 FWD_LINK=/etc/svc/volatile/ec2-zones.link
-SETUP_LOG=/var/log/prompt-config.log
+GW_OURS=/etc/svc/volatile/ec2-zones.gw
+POOL_NEW=/etc/svc/volatile/ec2-pool.new
 USBKEY=/usbkey
 KEYFILE=authorized_keys
 STAMP=$USBKEY/ec2-instance-id
 POOL=zones
 POOL_PROP=smartdc:ec2-init
+POOL_ID_PROP=smartdc:ec2-instance
 EBS_PRODUCT='Elastic Block Store'
 VPC_TAG=vpc0
 VPC_GW=vpcgw0
@@ -193,28 +195,31 @@ function link_down
 # Prints the bytes at an offset of a disk as hex digits.
 function disk_bytes
 {
-    local off=$2 len=$3
+    local off=$2 len=$3 out
 
-    dd if=/dev/rdsk/${1}p0 bs=512 skip=$((off / 512)) \
+    out=$(dd if=/dev/rdsk/${1}p0 bs=512 skip=$((off / 512)) \
         count=$(((off % 512 + len + 511) / 512)) 2>/dev/null |
-        od -An -v -tx1 -j $((off % 512)) -N $len | tr -d ' \n'
+        od -An -v -tx1 -j $((off % 512)) -N $len | tr -d ' \n')
+    (( ${#out} == len * 2 )) || return 1
+    echo "$out"
 }
 
 #
 # True if the disk carries a partition table or a file system that
-# "zpool create" does not know to look for.
+# "zpool create" does not know to look for, or cannot be read.  Each entry
+# is an offset and the bytes expected there: MBR, GPT, XFS, LUKS, ext2/3/4,
+# LVM2, btrfs.
 #
 function disk_in_use
 {
-    local d=$1
+    local d=$1 sig want got
 
-    [[ $(disk_bytes $d 510 2) == 55aa ]] && return 0          # MBR
-    [[ $(disk_bytes $d 512 8) == 4546492050415254 ]] && return 0  # GPT
-    [[ $(disk_bytes $d 0 4) == 58465342 ]] && return 0        # XFS
-    [[ $(disk_bytes $d 0 4) == 4c554b53 ]] && return 0        # LUKS
-    [[ $(disk_bytes $d 1080 2) == 53ef ]] && return 0         # ext2/3/4
-    [[ $(disk_bytes $d 536 8) == 4c564d3220303031 ]] && return 0  # LVM2
-    [[ $(disk_bytes $d 65600 8) == 5f42485266535f4d ]] && return 0  # btrfs
+    for sig in 510:55aa 512:4546492050415254 0:58465342 0:4c554b53 \
+        1080:53ef 536:4c564d3220303031 65600:5f42485266535f4d; do
+        want=${sig#*:}
+        got=$(disk_bytes $d ${sig%:*} $((${#want} / 2))) || return 0
+        [[ $got == "$want" ]] && return 0
+    done
     return 1
 }
 
@@ -225,8 +230,9 @@ function disk_in_use
 #
 function pool_disk
 {
-    local line disk found= n=0
+    local line disk disks found= n=0
 
+    disks=$(diskinfo -Hp) && [[ -n $disks ]] || return 1
     while IFS= read -r line; do
         [[ $line == *"$EBS_PRODUCT"* ]] || continue
         disk=$(echo "$line" | awk '{ print $2 }')
@@ -234,7 +240,7 @@ function pool_disk
             grep -q '^Volume Label: SMARTOSBOOT' && continue
         found=$line
         (( n++ ))
-    done < <(diskinfo -Hp)
+    done <<< "$disks"
     (( n == 1 )) || return 1
     echo "$found"
 }
@@ -245,7 +251,7 @@ function pool_disk
 #
 function create_pool
 {
-    local line=$1
+    local line=$1 id=$2
     local disk
 
     disk=$(echo "$line" | awk '{ print $2 }')
@@ -257,8 +263,20 @@ function create_pool
         disklayout -f /etc/svc/volatile/ec2-pool.disks single \
         > /etc/svc/volatile/ec2-pool.json &&
         mkzpool $POOL /etc/svc/volatile/ec2-pool.json &&
+        touch $POOL_NEW &&
         zfs set atime=off $POOL &&
+        zfs set $POOL_ID_PROP=$id $POOL &&
         zfs set $POOL_PROP=managed $POOL
+}
+
+# Removes the pool that create_pool made in this boot, so that setup can run
+# again from the start.
+function destroy_new_pool
+{
+    [[ -f $POOL_NEW && ! -f $USBKEY/config ]] || return 0
+    swap -d /dev/zvol/dsk/$POOL/swap 2>/dev/null
+    umount $USBKEY 2>/dev/null
+    zpool destroy -f $POOL && rm -f $POOL_NEW
 }
 
 # Sets root's password to a random value that is not kept anywhere.
@@ -269,11 +287,11 @@ function reset_root_password
     set +o xtrace
     pw=$(openssl rand -hex 24)
     hash=
-    (( ${#pw} == 48 )) && hash=$(/usr/lib/cryptpass "$pw")
+    (( ${#pw} == 48 )) && hash=$(/usr/lib/cryptpass "$pw") || hash=
     pw=
     rc=1
     # /etc/shadow is this file, mounted over; it must be written in place.
-    if [[ -n $hash ]] && sed -e "s|^root:[^:]*:|root:${hash}:|" \
+    if [[ $hash == \$* ]] && sed -e "s|^root:[^:]*:|root:${hash}:|" \
         $USBKEY/shadow > $USBKEY/shadow.ec2; then
         cat $USBKEY/shadow.ec2 > $USBKEY/shadow
         rc=$?
@@ -286,17 +304,23 @@ function reset_root_password
 #
 # The instance was made from another instance's pool.  Nothing that
 # identified the old one may carry over: the ssh service makes new host keys
-# when there are none.
+# when there are none.  None of this needs the network.
 #
 function new_identity
 {
-    local mac=$1
+    local old=$1 id=$2
 
     rm -f /var/ssh/ssh_host_*
     [[ -z $(ls /var/ssh/ssh_host_* 2>/dev/null) ]] || return 1
     reset_root_password || return 1
-    sed -e "s/^admin_nic=.*/admin_nic=$mac/" $USBKEY/config \
-        > $USBKEY/config.ec2 && mv $USBKEY/config.ec2 $USBKEY/config
+    (umask 077; sed -e "s/^hostname=$old\$/hostname=$id/" $USBKEY/config \
+        > $USBKEY/config.ec2) && mv $USBKEY/config.ec2 $USBKEY/config
+}
+
+function set_admin_nic
+{
+    (umask 077; sed -e "s/^admin_nic=.*/admin_nic=$1/" $USBKEY/config \
+        > $USBKEY/config.ec2) && mv $USBKEY/config.ec2 $USBKEY/config
 }
 
 #
@@ -326,13 +350,13 @@ function update_key
     fi
     if $cloned; then
         if ! mac=$(imds_get meta-data/mac) || ! valid_mac "$mac" ||
-            ! new_identity "$mac"; then
-            warn "could not give this instance its own identity"
+            ! set_admin_nic "$mac"; then
+            warn "could not set the admin NIC for this instance"
             return 1
         fi
     fi
     if [[ -n $file && $file != "$KEYFILE" ]]; then
-        echo "$id" > $STAMP
+        zfs set $POOL_ID_PROP=$id $POOL && echo "$id" > $STAMP
         return
     fi
 
@@ -340,7 +364,7 @@ function update_key
     rc=$?
     if (( rc == ENOKEY )); then
         warn "instance has no key pair; root cannot log in over ssh"
-        echo "$id" > $STAMP
+        zfs set $POOL_ID_PROP=$id $POOL && echo "$id" > $STAMP
         return
     fi
     if (( rc != 0 )) || ! valid_key "$key"; then
@@ -357,7 +381,7 @@ function update_key
         echo "root_authorized_keys_file=$KEYFILE" >> $USBKEY/config ||
             return 1
     fi
-    echo "$id" > $STAMP
+    zfs set $POOL_ID_PROP=$id $POOL && echo "$id" > $STAMP
 }
 
 # sshd uses the first value it reads for each of these.
@@ -388,6 +412,7 @@ function write_answers
     (umask 077; cat > $ANSWERS <<ANSWERS
 {
   "config_console": "ec2",
+  "unattended": "true",
   "skip_instructions": "true",
   "simple_headers": "true",
   "admin_nic": "$mac",
@@ -414,17 +439,6 @@ ANSWERS
     return $rc
 }
 
-#
-# The setup script traces the generated root password into its log, which
-# setup then copies to the pool.
-#
-function scrub_setup_log
-{
-    [[ -f $SETUP_LOG ]] || return 0
-    (umask 077; sed -e 's/[0-9a-f]\{48\}/<redacted>/g' $SETUP_LOG \
-        > $SETUP_LOG.ec2) && mv $SETUP_LOG.ec2 $SETUP_LOG
-}
-
 function first_boot
 {
     local id=$1
@@ -442,14 +456,16 @@ function first_boot
     fi
     link_down
 
-    if ! create_pool "$disk"; then
-        warn "could not create the $POOL pool; leaving setup to the console"
-        return 0
-    fi
     # The copy of /etc/ssh that setup saves to /usbkey inherits this.
     if ! harden_sshd || ! write_answers "$mac" "$id"; then
         rm -f $ANSWERS
         warn "could not prepare unattended setup; leaving it to the console"
+        return 0
+    fi
+    if ! create_pool "$disk" "$id"; then
+        rm -f $ANSWERS
+        destroy_new_pool
+        warn "could not create the $POOL pool; leaving setup to the console"
         return 0
     fi
 
@@ -457,13 +473,14 @@ function first_boot
     /smartdc/lib/sdc-on-tty -d /dev/console \
         /smartdc/lib/smartos_prompt_config.sh -f $ANSWERS $USBKEY
     rm -f $ANSWERS
-    scrub_setup_log
-    warn "unattended setup did not finish"
+    destroy_new_pool ||
+        warn "could not remove the unfinished $POOL pool"
+    warn "unattended setup did not finish; leaving it to the console"
 }
 
 function setup
 {
-    local id cloned=false
+    local id old cloned=false
 
     trap link_down EXIT
 
@@ -489,12 +506,19 @@ function setup
         warn "an earlier setup did not finish; not installing a key"
         return 0
     fi
+    # The pool remembers the instance it was created on.
+    old=$(zfs get -Ho value $POOL_ID_PROP $POOL)
     if [[ -f $STAMP ]]; then
-        [[ $(<$STAMP) == "$id" ]] && return 0
+        old=$(<$STAMP)
+        [[ $old == "$id" ]] && return 0
         cloned=true
-    else
-        scrub_setup_log ||
-            warn "could not remove the root password from the setup log"
+    elif valid_id "$old" && [[ $old != "$id" ]]; then
+        cloned=true
+    fi
+    if $cloned && ! new_identity "$old" "$id"; then
+        warn "could not give this instance its own identity; ssh stays off"
+        svcadm disable -t svc:/network/ssh:default
+        return 0
     fi
     update_key "$id" $cloned || warn "could not store root's ssh key"
     link_down
@@ -570,8 +594,11 @@ function network_reset
             rc=1
         fi
     fi
-    if ifconfig $VPC_GW >/dev/null 2>&1; then
-        ifconfig $VPC_GW unplumb || rc=1
+    if [[ -f $GW_OURS ]]; then
+        if ifconfig $VPC_GW >/dev/null 2>&1; then
+            ifconfig $VPC_GW unplumb || rc=1
+        fi
+        (( rc == 0 )) && rm -f $GW_OURS
     fi
     return $rc
 }
@@ -630,7 +657,11 @@ function network
         warn "$VPC_GW is not on $VPC_TAG"
         return 1
     fi
-    ifconfig $VPC_GW plumb || return 1
+    if ifconfig $VPC_GW >/dev/null 2>&1; then
+        warn "$VPC_GW is already in use"
+        return 1
+    fi
+    touch $GW_OURS && ifconfig $VPC_GW plumb || return 1
 
     # Nothing is forwarded until this is in place.
     if ! block_imds; then

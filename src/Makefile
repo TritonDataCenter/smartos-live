@@ -107,9 +107,11 @@ JS_CHECK_TARGETS=\
 	img/sbin/imgadm \
 	img/test/*.test.js \
 	vm/common/nictag.js \
+	vm/tests/bhyve-flex-matrix.js \
 	vm/tests/common.js \
 	vm/tests/test-alias.js \
 	vm/tests/test-bhyve-disk-resize.js \
+	vm/tests/test-bhyve-flex-update.js \
 	vm/tests/test-bhyve-flex-quota.js \
 	vm/tests/test-bhyve-pci.js \
 	vm/tests/test-bhyve-pci_slot.js \

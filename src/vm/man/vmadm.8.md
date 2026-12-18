@@ -1212,8 +1212,42 @@ tab-complete UUIDs rather than having to type them out for every command.
         may use for its disks and snapshots of those disks. If this value is not
         set, it will not be possible to create snapshots of the instance.
 
-        This value must be at least as large as the sum of all of the
-        disk.*.size values.
+        A positive budget must cover the total disk sizes and the space
+        used by their snapshots. On update, vmadm checks changes against the
+        proposed budget, or the existing budget if you omit this property.
+        You can increase the budget and grow a disk in the same update.
+        Replacing a disk can temporarily require space for both disks.
+        A single update cannot remove a volume and also reattach it or
+        change its properties. If the cached disk size disagrees with ZFS,
+        vmadm rejects the resize. Reload the VM before retrying.
+        Disk sizes must be positive. If an update both grows and shrinks
+        disks, growth must fit without relying on space from the shrink.
+        To use that space, shrink first and check free_space before growing
+        another disk.
+
+        Before saving a smaller budget, vmadm checks how much space the
+        snapshots retain after the shrink. If a later step fails, the error
+        lists disks already resized, added or destroyed. Check the disk
+        list and omit completed operations before retrying. When adding
+        and shrinking disks together, vmadm waits for the shrinks to
+        succeed before attaching the new disks. A failed update cannot
+        undo a completed shrink.
+
+        A snapshot hold or dependent clone prevents disk removal. vmadm
+        checks for both before changing the VM and waits for removal to
+        succeed before saving a smaller budget. If growing or attaching
+        a disk requires space from a removal, vmadm destroys the old
+        volume first. A subsequent resize or attachment failure cannot
+        restore that volume. If removal fails, vmadm tries to clean up
+        replacement volumes that it created but has not attached.
+
+        If the final quota adjustment fails, resubmitting
+        flexible_disk_size recalculates the parent quota and reservation
+        even when the budget is unchanged.
+
+        With a positive budget, vmadm rejects disk and quota changes if
+        it cannot account for a retained or added disk in the VM dataset.
+        CD-ROM devices do not count toward the budget.
 
         type: integer (number of MiB)
         vmtype: bhyve

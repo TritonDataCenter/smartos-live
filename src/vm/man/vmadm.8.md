@@ -1227,9 +1227,14 @@ tab-complete UUIDs rather than having to type them out for every command.
         allocated to disks nor in use by snapshots of those disks. If snapshots
         are present, writes to disks may reduce this value.
 
+        For flexible disks, vmadm get, json and list refresh this value
+        from ZFS when requested. Snapshot writes may leave the cached
+        value stale if the live query fails or a disk is outside the VM
+        dataset. All child volumes count, including detached disks.
+
         type: integer (number of MiB)
         vmtype: bhyve
-        listable: no
+        listable: yes
         create: no
         update: no
 

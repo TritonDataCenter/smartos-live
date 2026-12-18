@@ -207,3 +207,62 @@ test('test impossible bhyve flexible_disk_size', function (t) {
         });
     });
 });
+
+test('count child reservations on create and quota update', function (t) {
+    var uuid = libuuid.create();
+    var dataset = 'zones/' + uuid;
+    var calculate = VM.volsizeToRefreservation;
+    var charged = false;
+
+    // Make the extra parent charge deterministic on any pool layout.
+    // Only intercept this VM's disk and keep the real ZFS calculation.
+    VM.volsizeToRefreservation = function (name, props, log, next) {
+        if (name !== dataset + '/disk0') {
+            calculate(name, props, log, next);
+            return;
+        }
+        VM.volsizeToRefreservation = calculate;
+        zfs(['create', '-o', 'mountpoint=none', '-o', 'reservation=128M',
+            dataset + '/extra'], function (err) {
+            if (err) {
+                next(err);
+                return;
+            }
+            charged = true;
+            calculate(name, props, log, next);
+        });
+    };
+
+    VM.create({
+        uuid: uuid,
+        alias: 'test-bhyve-parent-usage-' + process.pid,
+        brand: 'bhyve',
+        ram: 256,
+        autoboot: false,
+        do_not_inventory: true,
+        flexible_disk_size: 128,
+        disks: [ {boot: true, model: 'virtio', size: 128} ]
+    }, function (err) {
+        VM.volsizeToRefreservation = calculate;
+        t.ok(charged, 'created child reservation');
+        t.ifError(err, 'create with additional usage');
+        if (err) {
+            t.end();
+            return;
+        }
+
+        VM.update(uuid, {quota: 2}, function (updateErr) {
+            t.ifError(updateErr, 'update with additional usage');
+            zfs(['get', '-Hp', '-o', 'value', 'refreservation', dataset],
+                function (getErr, fds) {
+                    t.ifError(getErr, 'read root reservation');
+                    t.equal(Number(fds.stdout), 2047 * 1024 * 1024,
+                        'root reservation leaves the snapshot margin');
+                    VM.delete(uuid, function (deleteErr) {
+                        t.ifError(deleteErr, 'delete VM');
+                        t.end();
+                    });
+                });
+        });
+    });
+});

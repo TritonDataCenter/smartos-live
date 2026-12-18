@@ -75,7 +75,7 @@ var bhyve_payload = {
     ram: 512,
     vcpus: 1,
     flexible_disk_size: 2048,
-    disks: [{boot: true, model: 'virtio', size: 512}]
+    disks: [ {boot: true, model: 'virtio', size: 512} ]
 };
 
 /*
@@ -132,8 +132,8 @@ cases.forEach(function (d) {
 
                 vmobj = o;
                 if (thing_name === 'bhyve') {
-                    readLimits(vmobj, function (err, values) {
-                        t.ifError(err, 'read ZFS limits before send');
+                    readLimits(vmobj, function (readErr, values) {
+                        t.ifError(readErr, 'read ZFS limits before send');
                         limits = values;
                         t.end();
                     });
@@ -338,8 +338,8 @@ cases.forEach(function (d) {
                     });
 
                     if (thing_name === 'bhyve') {
-                        readLimits(obj, function (err, values) {
-                            t.ifError(err, 'read ZFS limits after receive');
+                        readLimits(obj, function (readErr, values) {
+                            t.ifError(readErr, 'read ZFS limits after receive');
                             t.equal(values, limits, 'ZFS limits preserved');
                             t.end();
                         });

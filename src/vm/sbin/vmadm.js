@@ -1060,7 +1060,7 @@ function main(callback)
     case 'get':
     case 'json':
         uuid = getUUID(command, parsed);
-        VM.load(uuid, function (err, obj) {
+        VM.load(uuid, {refreshFreeSpace: true}, function (err, obj) {
             if (err && err.code === 'ENOENT' && err.statusCode === 404) {
                 /*
                  * In the vminfod world, a VM not found error is expressed a

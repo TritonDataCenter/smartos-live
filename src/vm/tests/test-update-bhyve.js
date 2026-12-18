@@ -533,6 +533,30 @@ test('update bhyve VM flexible_disk_size', function (t) {
     });
 });
 
+test('reject bhyve flex budget below existing disk usage', function (t) {
+    VM.load(vm_uuid, function (loadErr, before) {
+        t.ifError(loadErr, 'load VM before update');
+        if (loadErr) {
+            t.end();
+            return;
+        }
+        VM.update(vm_uuid, {flexible_disk_size: 1}, function (err) {
+            t.ok(err && /exceeds flexible_disk_size/.test(err.message),
+                'update reports a disk budget error: ' + err);
+            VM.load(vm_uuid, function (reloadErr, after) {
+                t.ifError(reloadErr, 'load VM after rejected update');
+                if (!reloadErr) {
+                    t.equal(after.flexible_disk_size, before.flexible_disk_size,
+                        'configured flex budget is unchanged');
+                    t.equal(after.quota, before.quota,
+                        'reported root quota is unchanged');
+                }
+                t.end();
+            });
+        });
+    });
+});
+
 var unique_id = 0;
 
 function test_update_ram(ram)

@@ -22,6 +22,7 @@
  * CDDL HEADER END
  *
  * Copyright (c) 2019, Joyent, Inc.
+ * Copyright 2026 Edgecast Cloud LLC.
  *
  */
 
@@ -490,13 +491,15 @@ function addFakeFields(m)
         && BRAND_OPTIONS[m.brand].features.type) {
 
         // TYPE header is 4 characters, so truncate brand name there too.
-        m.type = BRAND_OPTIONS[m.brand].features.type.substr(0, 4);
+        // A brand that shares another's type can list under its own.
+        m.type = (BRAND_OPTIONS[m.brand].features.list_type
+            || BRAND_OPTIONS[m.brand].features.type).substr(0, 4);
     } else {
         // When we don't know 'type', treat as OS VM
         m.type = 'OS';
     }
 
-    if (m.brand !== 'kvm' && m.brand !== 'bhyve') {
+    if (!VM.isHvmBrand(m.brand)) {
         // when we do not normally have 'ram', set as fake property for
         // consistency
         m.ram = m.max_physical_memory;

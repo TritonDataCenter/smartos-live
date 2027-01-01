@@ -191,7 +191,15 @@ piadm(8) -- Manage SmartOS Platform Images
         subcommand, it will be used.  Lack of -i is equivalent to `-i media`.
         As mentioned earlier, it is up to the administrator to know which
         pool the system will actually boot. Unlike install, this command will
-        always attempt to install a corresponding boot image as well.
+        always attempt to install a corresponding boot image as well.  The
+        source must therefore provide a Platform Image, and a boot image too
+        unless the pool already has one: an ISO image, or a PI gzipped
+        tarball with its boot image tarball next to it.  A boot image tarball
+        alone is refused.  A Platform Image or boot image that is already on
+        the pool, for example because the pool was bootable before, is used
+        as it is.  The MBR and/or ESP are always updated.  If the installation fails without changing
+        anything (exit status 1), the pool's bootfs property is restored and
+        a boot filesystem created by this command is destroyed.
 
         The -r flag will refresh a bootable pool's MBR and/or ESP.  This is
         especially useful on mirror or raidz pools that have new devices
@@ -228,7 +236,9 @@ piadm(8) -- Manage SmartOS Platform Images
 
         The opposite of `install`, and only accepts a PI-stamp.  If a boot
         image exists with the specified PI-stamp, it will also be removed
-        unless it is the only boot image available.
+        unless it is the only boot image available.  A boot image with no
+        matching Platform Image (see `install`) is removed the same way, by
+        its PI-stamp, unless it is the current boot image.
 
 	`destroy` and `remove` are synonyms, for those used to other
 	distros' `beadm`.
@@ -249,7 +259,8 @@ piadm(8) -- Manage SmartOS Platform Images
 
           - The word "latest", which will consult the well-known SmartOS PI
             repository for the latest ISO image.  This requires network
-            reachability and working name resolution.
+            reachability and working name resolution.  The repository's
+            "latest" object names the PI-stamp to install.
 
           - The word "media", which will attempt to find a mountable optical
             media (CD or DVD) or USB-key with SmartOS on it.  The SmartOS
@@ -258,16 +269,39 @@ piadm(8) -- Manage SmartOS Platform Images
           - An ISO image file path.
 
           - A PI gzipped tarball file path.  NOTE this source does not have
-            a boot image in it.
+            a boot image in it.  If a boot image tarball for the same
+            PI-stamp (boot-<PI-stamp>.tgz or boot-release-*-<PI-stamp>.tgz)
+            is in the same directory, and that boot image is not installed
+            yet, it is installed too.  If that file turns out not to be the
+            boot image for the PI-stamp, a warning is issued and only the
+            Platform Image is installed.
 
-          - A URL to either one of an ISO image or a gzipped PI tarball.
+          - A boot image gzipped tarball file path (containing boot/ and
+            etc/version/boot, like boot-<PI-stamp>.tgz).  Only the boot
+            image is installed, as boot-<PI-stamp>; it is used when the
+            Platform Image with the same PI-stamp is activated.  The
+            current boot image's loader.conf, if present, is copied into
+            the new boot image; otherwise a default one for standalone
+            SmartOS is created, using the console and root password hash
+            the running system was booted with.  The tarball's etc/ is ignored, unless the
+            pool has no boot image installed, in which case this boot image
+            becomes the current one.  A boot image tarball cannot be used
+            with `bootable -e -i`.
+
+          - A URL to either one of an ISO image, a gzipped PI tarball, or a
+            gzipped boot image tarball.  The directory it is in must also
+            have a checksums file that lists it, for example
+            https://example.com/PIs/md5sums.txt for
+            https://example.com/PIs/platform-20200715T192200Z.tgz.  See
+            PIADM_SUM_URL and PIADM_NO_SUM below for alternatives.
 
         This command is disallowed on Triton Compute Nodes.
 
       piadm list [ZFS-pool-name]
 
         Lists the available platform images (and boot images) on bootable
-        pools.
+        pools.  A boot image with no matching Platform Image is listed
+        with "-" in the NOW and NEXT columns.
 
       piadm update [ZFS-pool-name]
 
@@ -333,9 +367,10 @@ The following environment variables affect piadm(8) downloads internally.
     PIADM_SUM_URL
                    If set, this properly-formed URL will be used to
                    retrieve the checksums file.
-                   If not set, the default source of SmartOS PIs
-                   has a checksums file, based on
-                   PIADM_DIGEST_ALGORITHM (see below).
+                   If not set, the checksums file is expected in the
+                   same directory as the downloaded file, named after
+                   PIADM_DIGEST_ALGORITHM (see below), for example
+                   md5sums.txt.
                    The file is a list of {checksum, space, filename}
                    tuples, one per line.
 
